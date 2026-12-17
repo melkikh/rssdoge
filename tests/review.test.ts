@@ -114,3 +114,29 @@ describe("read-only review endpoint", () => {
     expect(await partial.json()).toMatchObject({ journal_available: false, candidate: { body: candidate.body } });
   });
 });
+
+describe("error endpoints", () => {
+  const ctx = { waitUntil: vi.fn() } as any;
+  const kvGet = vi.fn(async (key: string) => key === "errors" ? { groups: { "rank/x": { key: "rank/x", status: "open", lastAt: "2026-12-17T08:00:00Z" } } } : null);
+  const heartbeat = vi.fn(async (_request: Request) => new Response("send\n"));
+  const env = { ENVIRONMENT: "production", TELEGRAM_TOKEN: "test-secret", HEARTBEAT: { fetch: heartbeat }, HEARTBEAT_TOKEN: "h".repeat(64), RSSDOGE: { get: kvGet, put: vi.fn() } } as any;
+  const call = (path: string, method: string, token?: string) => worker.fetch(new Request(`https://worker.test${path}`, {
+    method, headers: token ? { Authorization: `Bearer ${token}` } : {},
+  }), env, ctx);
+
+  it("requires authentication", async () => {
+    expect((await call("/debug/errors", "GET")).status).toBe(401);
+    expect((await call("/debug/errors/test", "POST", "wrong")).status).toBe(401);
+    expect(heartbeat).not.toHaveBeenCalled();
+  });
+
+  it("lists groups and sends a channel test event to infra/events", async () => {
+    const list = await call("/debug/errors", "GET", "test-secret");
+    expect(await list.json()).toMatchObject({ open: 1, groups: [{ key: "rank/x" }] });
+    const test = await call("/debug/errors/test", "POST", "test-secret");
+    expect(await test.json()).toEqual({ sent: true, error: null });
+    const request = heartbeat.mock.calls[0][0];
+    expect(new URL(request.url).search).toBe("");
+    expect(await request.text()).toMatch(/^test: alert channel check/);
+  });
+});

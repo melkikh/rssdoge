@@ -14,7 +14,7 @@ import { KV } from "./kv";
 import { runScheduled } from "./run";
 import { buildTagStatuses, publicCandidate, renderStatusHtml } from "./status";
 import { sortDate } from "./utils";
-import { ErrorTracker, flushErrors } from "./alerts";
+import { ErrorTracker, flushErrors, sendNotification } from "./alerts";
 import { publicDecision, resolveReview, REVIEW_SECTIONS } from "./review";
 import { JOURNAL_DAYS, JOURNAL_LIMIT } from "./journal";
 
@@ -145,6 +145,15 @@ async function errorsHandler(_request: IRequest, _env: Env, ctx: Ctx) {
   }, { headers: { "cache-control": "no-store" } });
 }
 
+// Channel check: one event to infra/events through heartbeat; error groups are not touched.
+async function errorsTestHandler(_request: IRequest, env: Env) {
+  const code = await sendNotification(env, {
+    kind: "digest", level: "warning", keys: [],
+    text: `test: alert channel check, release ${env.RELEASE ?? "unknown"}`,
+  });
+  return json({ sent: code === null, error: code }, { status: code === null ? 200 : 502, headers: { "cache-control": "no-store" } });
+}
+
 function bodyPreview(body: string) {
   return {
     length: body.length,
@@ -249,6 +258,7 @@ router
   .get("/", indexHandler)
   .get("/debug/review/:ref", authMiddleware, reviewHandler)
   .get("/debug/errors", authMiddleware, errorsHandler)
+  .post("/debug/errors/test", authMiddleware, errorsTestHandler)
   .post("/debug/tag/:tag", authMiddleware, debugTagHandler)
   .all("*", () => error(404));
 
