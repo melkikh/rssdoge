@@ -122,7 +122,7 @@ describe("publish", () => {
     const env = { AI: { run: async (model: string) => ({ response: model === config.rankModel ? '{"ids":["c1"]}' : "- Готовый текст" }) } } as any;
     await runScheduled({ scheduledTime: now.getTime() } as ScheduledController, env, ctx);
     expect(JSON.parse(store.data.get("feedback:321")!)).toMatchObject({
-      messageId: 321, sentAt: now.toISOString(), reactions: {},
+      messageId: 321, sentAt: now.toISOString(), reactions: {}, text: expect.stringContaining("Good story"),
       articles: [expect.objectContaining({ id: candidate.id, title: "Good story", source: "test" })],
     });
     expect(ctx.errors.capture).not.toHaveBeenCalledWith(expect.objectContaining({ stage: "feedback" }));

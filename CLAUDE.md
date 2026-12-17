@@ -249,6 +249,23 @@ Public `?format=json` includes `review_id` on candidates and decisions, `event_i
 
 The current shortlist and prompts do not reconstruct a past rank call. Rejected bodies, old prompts, raw model responses, and generated summaries are not archived by this feature. Retention remains unchanged. Discuss references through the local `rssdoge-review` skill, maintained at `/Users/melkikh/proj/skills/rssdoge-review` and connected through `.agents/skills/rssdoge-review`. Questions and feedback stay in chat; prompt changes follow the user's request, not the mere presence of a comment.
 
+## Editorial feedback (channel reactions)
+
+Since 2026-12-17 every published message is stored in KV as `feedback:<message_id>` (180-day TTL) with its articles (review ID, source, kind, gate verdict) and the sent text. The bot webhook (`POST /telegram/webhook`, only `message_reaction_count`, header `X-Telegram-Bot-Api-Secret-Token` = HMAC-SHA256 of a fixed label keyed by the bot token) keeps the latest reaction totals per message. Channel reactions are anonymous: the totals do not show who reacted. Messages published before 2026-12-17 get records without articles. An edition with two articles is one message, so its reactions cannot be attributed to one article. While the webhook is set, `getUpdates` does not work for this bot. `GET /debug/telegram/webhook` shows the webhook state, `POST` sets it; `GET /debug/feedback` lists records, newest first.
+
+The channel allows two reactions: 🔥 (worth publishing) and 💩 (should not have been published, or the summary is poor; the sent text distinguishes the two).
+
+Feedback review is run on the owner's request, never automatically, and its default outcome is "no change":
+
+1. Collect for the period: reactions (`read.mjs feedback`), error groups (`read.mjs errors`), the journal (`read.mjs list`, `show`). Read the previous entries of `plans/feedback-log.md` first.
+2. Describe what the data shows per message, separating the owner's signal from what cannot be attributed (two-article editions, anonymous totals).
+3. Propose a change to a prompt, threshold, source or model only with at least three independent examples of the same pattern (different sources or editions), one example the change should fix and one nearby example it must preserve, taken from 🔥 or kept items. One reaction, one source or one edition is not enough.
+4. Check each proposal against the counter-arguments: base rate (how many similar items were fine), whether the cause is the source rather than the prompt, whether gate scores already separate the cases. A proposal rejected earlier comes back only with new examples.
+5. At most one change per review, applied only after the owner agrees. After several editions compare the outcome with the expected effect.
+6. Record the review in `plans/feedback-log.md`: period, data volume, observations, proposals with evidence and verdict, the change made (if any) and what to check next time.
+
+Replay is limited: `/debug/tag/:tag` re-runs gate on current feed items with an optional model override; rejected article bodies are not archived.
+
 ## Running locally
 
 `dotenvx` is a local dependency, not a global command. Use `./node_modules/.bin/dotenvx` or `npx dotenvx`.

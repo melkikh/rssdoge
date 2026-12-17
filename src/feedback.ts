@@ -27,6 +27,8 @@ export type FeedbackRecord = {
   /** Absent for messages published before feedback tracking (2026-12-17). */
   sentAt?: string;
   articles: FeedbackArticle[];
+  /** Sent text (HTML), to tell a poor choice from a poor summary. */
+  text?: string;
   reactions: Record<string, number>;
   reactionsAt?: string;
 };
@@ -35,10 +37,11 @@ export function feedbackKey(messageId: number): string {
   return `${FEEDBACK_PREFIX}${messageId}`;
 }
 
-export function publishedRecord(messageId: number, sentAt: Date, candidates: Candidate[]): FeedbackRecord {
+export function publishedRecord(messageId: number, sentAt: Date, candidates: Candidate[], text?: string): FeedbackRecord {
   return {
     messageId,
     sentAt: sentAt.toISOString(),
+    text,
     articles: candidates.map((candidate) => ({
       id: candidate.id,
       reviewId: articleReviewId(candidate.link),

@@ -605,7 +605,7 @@ export async function publish(env: Env, ctx: RunContext, now: Date, batch: Publi
   if (messageId === null) ctx.errors.capture({ message: "Telegram did not return a message id", stage: "feedback", code: "no_message_id" });
   else {
     try {
-      await ctx.kv.putFeedback(publishedRecord(messageId, now, message.candidates));
+      await ctx.kv.putFeedback(publishedRecord(messageId, now, message.candidates, message.text));
     } catch (err) {
       ctx.errors.capture({ message: "Failed to record published message for feedback", cause: err, stage: "feedback", code: "feedback_write" });
     }

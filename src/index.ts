@@ -202,7 +202,7 @@ async function webhookSetupHandler(request: IRequest, _env: Env, ctx: Ctx) {
     allowed_updates: ["message_reaction_count"],
     max_connections: 1,
   });
-  return json({ set: set.ok, set_error: set.description, ...(await webhookInfo(token)) }, { status: set.ok ? 200 : 502, headers: { "cache-control": "no-store" } });
+  return json({ set: set.ok, description: set.description, ...(await webhookInfo(token)) }, { status: set.ok ? 200 : 502, headers: { "cache-control": "no-store" } });
 }
 
 async function feedbackHandler(request: IRequest, _env: Env, ctx: Ctx) {
