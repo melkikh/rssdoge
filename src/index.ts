@@ -15,6 +15,7 @@ import { runScheduled } from "./run";
 import { buildTagStatuses, publicCandidate, renderStatusHtml } from "./status";
 import { sortDate } from "./utils";
 import { ErrorTracker, flushErrors, sendNotification } from "./alerts";
+import { applyReactionCounts, isConfiguredChat, parseReactionUpdate, sameSecret, webhookSecret } from "./feedback";
 import { publicDecision, resolveReview, REVIEW_SECTIONS } from "./review";
 import { JOURNAL_DAYS, JOURNAL_LIMIT } from "./journal";
 
@@ -154,6 +155,66 @@ async function errorsTestHandler(_request: IRequest, env: Env) {
   return json({ sent: code === null, error: code }, { status: code === null ? 200 : 502, headers: { "cache-control": "no-store" } });
 }
 
+// Telegram webhook: only message_reaction_count of the configured channel is used.
+// Any other authenticated update is acknowledged and ignored, so Telegram does not retry it.
+async function telegramWebhookHandler(request: IRequest, _env: Env, ctx: Ctx) {
+  const token = ctx.config.telegramToken;
+  const given = request.headers.get("X-Telegram-Bot-Api-Secret-Token") ?? "";
+  if (!token || !(await sameSecret(given, await webhookSecret(token)))) return error(401, "Unauthorized");
+  const update = parseReactionUpdate(await request.json().catch(() => null));
+  if (!update || !isConfiguredChat(update.chat, ctx.config.telegramChatID)) return json({ ok: true, used: false });
+  const record = applyReactionCounts(await ctx.kv.getFeedback(update.message_id), update);
+  await ctx.kv.putFeedback(record);
+  return json({ ok: true, used: true });
+}
+
+const WEBHOOK_INFO_FIELDS = ["url", "pending_update_count", "last_error_date", "last_error_message", "max_connections", "allowed_updates"] as const;
+
+async function telegramApi(token: string, method: string, body: Record<string, unknown> = {}) {
+  const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data: any = await response.json().catch(() => null);
+  return { ok: response.ok && data?.ok === true, result: data?.result, description: typeof data?.description === "string" ? data.description : null };
+}
+
+async function webhookInfo(token: string) {
+  const info = await telegramApi(token, "getWebhookInfo");
+  const result: Record<string, unknown> = {};
+  for (const field of WEBHOOK_INFO_FIELDS) if (info.result?.[field] !== undefined) result[field] = info.result[field];
+  return { ok: info.ok, info: result, error: info.description };
+}
+
+async function webhookStatusHandler(_request: IRequest, _env: Env, ctx: Ctx) {
+  return json(await webhookInfo(ctx.config.telegramToken), { headers: { "cache-control": "no-store" } });
+}
+
+// Points the bot webhook at this Worker. Telegram keeps one webhook per bot;
+// while it is set, getUpdates does not work for this bot.
+async function webhookSetupHandler(request: IRequest, _env: Env, ctx: Ctx) {
+  const token = ctx.config.telegramToken;
+  const url = new URL("/telegram/webhook", request.url).toString();
+  const set = await telegramApi(token, "setWebhook", {
+    url,
+    secret_token: await webhookSecret(token),
+    allowed_updates: ["message_reaction_count"],
+    max_connections: 1,
+  });
+  return json({ set: set.ok, set_error: set.description, ...(await webhookInfo(token)) }, { status: set.ok ? 200 : 502, headers: { "cache-control": "no-store" } });
+}
+
+async function feedbackHandler(request: IRequest, _env: Env, ctx: Ctx) {
+  const limit = Math.min(Math.max(parseInt(new URL(request.url).searchParams.get("limit") || "100", 10) || 100, 1), 300);
+  const messages = await ctx.kv.listFeedback(limit);
+  return json({
+    captured_at: new Date().toISOString(),
+    note: "Channel reactions are anonymous totals; a message with two articles gets one set of reactions.",
+    messages,
+  }, { headers: { "cache-control": "no-store" } });
+}
+
 function bodyPreview(body: string) {
   return {
     length: body.length,
@@ -259,6 +320,10 @@ router
   .get("/debug/review/:ref", authMiddleware, reviewHandler)
   .get("/debug/errors", authMiddleware, errorsHandler)
   .post("/debug/errors/test", authMiddleware, errorsTestHandler)
+  .get("/debug/feedback", authMiddleware, feedbackHandler)
+  .get("/debug/telegram/webhook", authMiddleware, webhookStatusHandler)
+  .post("/debug/telegram/webhook", authMiddleware, webhookSetupHandler)
+  .post("/telegram/webhook", telegramWebhookHandler)
   .post("/debug/tag/:tag", authMiddleware, debugTagHandler)
   .all("*", () => error(404));
 

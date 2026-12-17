@@ -2,6 +2,7 @@ import type { CurationState } from "./curation";
 import { emptyCurationState } from "./curation";
 import { JOURNAL_DAYS, mergeJournal, recentJournal, type JournalEntry } from "./journal";
 import { emptyErrorState, type ErrorState } from "./alerts";
+import { FEEDBACK_PREFIX, FEEDBACK_TTL_SECONDS, feedbackKey, type FeedbackRecord } from "./feedback";
 
 export interface FeedStat {
   lastRunAt: string;
@@ -109,6 +110,31 @@ export class KV {
 
   async putErrorState(state: ErrorState): Promise<void> {
     await this.kv.put("errors", JSON.stringify(state));
+  }
+
+  async getFeedback(messageId: number): Promise<FeedbackRecord | null> {
+    return (await this.kv.get(feedbackKey(messageId), { type: "json" })) as FeedbackRecord | null;
+  }
+
+  async putFeedback(record: FeedbackRecord): Promise<void> {
+    await this.kv.put(feedbackKey(record.messageId), JSON.stringify(record), { expirationTtl: FEEDBACK_TTL_SECONDS });
+  }
+
+  /** Newest messages first (message ids grow); at most `limit` records. */
+  async listFeedback(limit: number): Promise<FeedbackRecord[]> {
+    const ids: number[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.kv.list({ prefix: FEEDBACK_PREFIX, cursor });
+      for (const key of page.keys) {
+        const id = Number(key.name.slice(FEEDBACK_PREFIX.length));
+        if (Number.isSafeInteger(id)) ids.push(id);
+      }
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+    ids.sort((a, b) => b - a);
+    const records = await Promise.all(ids.slice(0, limit).map((id) => this.getFeedback(id)));
+    return records.filter((record): record is FeedbackRecord => record !== null);
   }
 
   async getJournal(now = new Date()): Promise<JournalEntry[]> {

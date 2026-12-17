@@ -28,6 +28,7 @@ import { KV } from "./kv";
 import { Telegram } from "./telegram";
 import { chunkParts, createPostMarkdown, TELEGRAM_MAX_MESSAGE } from "./utils";
 import { DecisionJournal, type Decision } from "./journal";
+import { publishedRecord } from "./feedback";
 
 export type RunContext = {
   config: AppConfig;
@@ -588,8 +589,9 @@ export async function publish(env: Env, ctx: RunContext, now: Date, batch: Publi
     return;
   }
   const bot = new Telegram({ token: ctx.config.telegramToken, chatID: ctx.config.telegramChatID });
+  let messageId: number | null;
   try {
-    await bot.sendMessage(message.text, {
+    messageId = await bot.sendMessage(message.text, {
       disablePreview: message.candidates.some((candidate) => candidate.kind === "paper"),
     });
   } catch (err) {
@@ -597,6 +599,16 @@ export async function publish(env: Env, ctx: RunContext, now: Date, batch: Publi
       stage: "send", outcome: "error", code: "telegram_failed", reason: "Telegram не подтвердил отправку выпуска. Кандидаты остались в пуле.",
     });
     throw err;
+  }
+  // Reactions arrive later through the webhook; the record links the message to its articles.
+  // A failed write loses feedback for this message only and must not undo the publication.
+  if (messageId === null) ctx.errors.capture({ message: "Telegram did not return a message id", stage: "feedback", code: "no_message_id" });
+  else {
+    try {
+      await ctx.kv.putFeedback(publishedRecord(messageId, now, message.candidates));
+    } catch (err) {
+      ctx.errors.capture({ message: "Failed to record published message for feedback", cause: err, stage: "feedback", code: "feedback_write" });
+    }
   }
   for (const candidate of message.candidates) ctx.journal?.add({
     ...article(candidate), stage: "send", outcome: "published", reason: "Выбрана rank и отправлена в Telegram.", gate: candidate.verdict,
@@ -627,7 +639,7 @@ export async function runScheduled(
       await persistIngestResults(runCtx, batch);
     }
   } catch (err) {
-    if (!journal.hasErrors) journal.add({ stage, outcome: "error", code: "run_failed", reason: "Запуск прерван необработанной ошибкой. Подробности в Glitchtip." });
+    if (!journal.hasErrors) journal.add({ stage, outcome: "error", code: "run_failed", reason: "Запуск прерван необработанной ошибкой. Подробности — в группах ошибок." });
     const sent = journal.entries.some((entry) => entry.stage === "send" && entry.outcome === "published");
     journal.add({ stage, outcome: sent ? "partial" : "failed", reason: sent
       ? "Telegram подтвердил отправку, но состояние выпуска сохранить не удалось. Возможен повтор отправки."

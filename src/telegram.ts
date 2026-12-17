@@ -7,7 +7,8 @@ export class Telegram {
     this.token = props.token;
   }
 
-  async sendMessage(message: string, opts?: { disablePreview?: boolean }): Promise<void> {
+  /** Returns the message id, or null if Telegram did not report one. */
+  async sendMessage(message: string, opts?: { disablePreview?: boolean }): Promise<number | null> {
     const data = {
       chat_id: this.chatID,
       text: message,
@@ -28,5 +29,8 @@ export class Telegram {
       const errText = await response.text();
       throw new Error(`Failed to sent message to Telegram: ${errText}`);
     }
+    const body: any = await response.json().catch(() => null);
+    const id = body?.result?.message_id;
+    return Number.isSafeInteger(id) ? id : null;
   }
 }
