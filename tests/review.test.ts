@@ -4,11 +4,6 @@ import { DecisionJournal } from "../src/journal";
 import { articleReviewId, eventReviewId, resolveReview } from "../src/review";
 import worker from "../src/index";
 
-vi.mock("../src/utils", async (original) => ({
-  ...await original<typeof import("../src/utils")>(),
-  initSentry: () => ({ captureException: vi.fn() }),
-}));
-
 const now = new Date();
 const link = "https://example.com/post";
 const candidate: Candidate = {
@@ -37,7 +32,7 @@ function runtime(journalFails = false) {
   const env = { ENVIRONMENT: "production", TELEGRAM_TOKEN: "test-secret", RSSDOGE: { get, put }, AI: { run: ai } } as any;
   const request = (path: string, token?: string) => worker.fetch(new Request(`https://worker.test${path}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
-  }), env, {} as any);
+  }), env, { waitUntil: vi.fn() } as any);
   return { get, put, ai, request };
 }
 

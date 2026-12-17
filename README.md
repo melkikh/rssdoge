@@ -15,8 +15,8 @@ Use the visible `A-…` article ID or `S1`–`S6` section ID when discussing the
 1. Obtain the Telegram bot's token via [@BotFather](https://t.me/BotFather) bot.
 2. Push secrets to Cloudflare:
    ```
-   echo -ne $TELEGRAM_TOKEN | wrangler secret put TELEGRAM_TOKEN
-   echo -ne $SENTRY_DSN | wrangler secret put SENTRY_DSN
+   echo -ne $TELEGRAM_TOKEN    Error alerts go through the heartbeat Worker of [melkikh/infra](https://github.com/melkikh/infra) (service binding `HEARTBEAT`). Its `workers/heartbeat/set-token.sh rssdoge` writes the shared token to both Workers (`HEARTBEAT_TOKEN` here). Without it errors are still grouped in KV and readable at `GET /debug/errors`.
+| wrangler secret put TELEGRAM_TOKEN
    ```
 3. Configure feeds, chat ID, models, and limits in `src/config.ts`; edit editorial prompts in `src/prompts.ts`. Gate and rank models must support the strict JSON Schema `response_format` used in `src/ai.ts`; responses are also validated locally.
 4. Configure the cron schedule in `wrangler.toml`.

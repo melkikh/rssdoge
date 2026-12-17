@@ -1,6 +1,7 @@
 import type { CurationState } from "./curation";
 import { emptyCurationState } from "./curation";
 import { JOURNAL_DAYS, mergeJournal, recentJournal, type JournalEntry } from "./journal";
+import { emptyErrorState, type ErrorState } from "./alerts";
 
 export interface FeedStat {
   lastRunAt: string;
@@ -98,6 +99,16 @@ export class KV {
 
   async putCurationState(state: CurationState): Promise<void> {
     await this.kv.put("curation", JSON.stringify(state));
+  }
+
+  async getErrorState(): Promise<ErrorState> {
+    const state = await this.kv.get("errors", { type: "json" });
+    if (!state || typeof state !== "object" || typeof (state as ErrorState).groups !== "object") return emptyErrorState();
+    return state as ErrorState;
+  }
+
+  async putErrorState(state: ErrorState): Promise<void> {
+    await this.kv.put("errors", JSON.stringify(state));
   }
 
   async getJournal(now = new Date()): Promise<JournalEntry[]> {

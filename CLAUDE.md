@@ -95,7 +95,7 @@ flowchart TD
     cursors --> journal["finally: append decisions once; 14 days / 200 entries"]
     sched -.-> failures["fetch / AI / send / storage errors"]
     failures --> journal
-    journal --> isolated["journal failure → Glitchtip; never changes publication state"]
+    journal --> isolated["journal failure → error group (/debug/errors); never changes publication state"]
 ```
 
 ### Per candidate
@@ -120,7 +120,7 @@ flowchart TD
     summary -->|valid bullets| send["eligible for this slot's single digest message; 0–2 items"]
     send --> persist["persist combined pool + successful slot after send"]
     processed -.-> log["journal: blog gate reasons; paper gate counts only"]
-    retry -.-> errors["journal: stage + model + safe diagnostic; raw output only in Glitchtip"]
+    retry -.-> errors["journal: stage + model + safe diagnostic; raw output only in /debug/errors"]
     fail -.-> errors
     wait -.-> final["journal: only ranked candidates are marked not selected; no invented rank reason"]
 ```
@@ -221,7 +221,7 @@ The decision journal adds one KV read and one write per cron invocation, in its 
 
 ## Errors and observability
 
-Historical identifiers say Sentry (`initSentry`, `sentry`, `SENTRY_DSN`), but the DSN points to Glitchtip. Important non-fatal failures use `captureException`; warning-level messages are not reliably delivered by the current Toucan/Glitchtip combination.
+Sentry/Glitchtip was removed on 2026-12-17 (`src/alerts.ts`). Every captured failure belongs to a group `stage/code[/source]` (source only for fetch/enrich). Groups live in KV `errors` with first/last time, count, a one-line message and up to 4k characters of detail (stack, cause chain or raw model output). The first occurrence of a group, or a reopened one, goes once through the `HEARTBEAT` service binding to the heartbeat Worker (`/event/rssdoge/<HEARTBEAT_TOKEN>`, repository melkikh/infra, `workers/heartbeat`) and from there to the infra Telegram group: rank, send, storage, run and publish to `infra/alerts`, other stages (fetch, gate, summary, http) to `infra/events`. Repeats are counted and listed in one daily digest in `infra/events`. A group with no occurrence in 3 consecutive scheduled runs is resolved with a `RESOLVED` notice; HTTP requests do not advance that counter. An undelivered notice is retried on the next invocation; the last refusal code is `last_send_error`. Telegram receives only the one-line message (up to 300 characters); detail is read through authenticated `GET /debug/errors`. Heartbeat drops events beyond 30 per hour.
 
 `scheduled()` captures and rethrows uncaught errors so Cloudflare also marks the cron failed. Independent cursor/seen/neuron/stats writes are isolated after the mandatory curation write.
 
@@ -237,7 +237,7 @@ Blog/analysis gate decisions retain the model's reason and the actual failed qua
 
 Every scheduled run buffers journal records and flushes once in `finally`, including rank/send/storage failures. Journal failure is captured independently and cannot roll back an edition or advance a cursor. A successful Telegram send is recorded before curation persistence, so a subsequent persistence failure remains visible alongside the actual send. If the journal cannot be read, the page shows an explicit unavailable banner rather than implying zero errors.
 
-AI diagnostics distinguish empty/truncated output, JSON syntax/ambiguity and specific schema fields or invalid rank IDs. Truncated gate/rank output fails closed. Public journal entries contain only bounded article metadata, validated gate verdicts and controlled error descriptions; raw outputs (up to 4k characters), finish reasons and exceptions are attached to Glitchtip events. All public HTML text is escaped and article links accept HTTP(S) only. Debug requests do not write journal entries.
+AI diagnostics distinguish empty/truncated output, JSON syntax/ambiguity and specific schema fields or invalid rank IDs. Truncated gate/rank output fails closed. Public journal entries contain only bounded article metadata, validated gate verdicts and controlled error descriptions; raw outputs (up to 4k characters), finish reasons and exceptions are kept in error groups (`/debug/errors`). All public HTML text is escaped and article links accept HTTP(S) only. Debug requests do not write journal entries.
 
 `POST /debug/tag/:tag` is authenticated in production and open in development. It fetches recent entries, enriches discovery link pages when configured, runs only the new editorial gate, and returns the verdict plus `would_pool`. It never sends, mutates KV, ranks, or summarizes. Query parameters: `since`, `limit` (1–10), and `model` for a gate-model override.
 

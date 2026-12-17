@@ -1,5 +1,3 @@
-import { Toucan } from 'toucan-js';
-import type { Env } from "./config";
 
 /** Newest first. Returns 0 for equal timestamps (a valid, consistent comparator). */
 export function sortDate(a: { date: Date | string }, b: { date: Date | string }): number {
@@ -80,14 +78,4 @@ function truncateOnNewline(text: string, max: number): string {
   const lastNewline = cut.lastIndexOf("\n");
   if (lastNewline > 0) return cut.slice(0, lastNewline) + suffix;
   return cut + suffix;
-}
-
-
-export function initSentry(request: unknown, env: Env, context: ExecutionContext): Toucan {
-  return new Toucan({
-    dsn: env.SENTRY_DSN,
-    release: env.RELEASE,
-    context,
-    request: request as Request | undefined,
-  });
 }

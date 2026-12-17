@@ -11,6 +11,12 @@ kv_namespaces = [
     { binding = "RSSDOGE", id = "76fc30a6d6d148d5be413382baa29228", preview_id = "73297cedbf154a03972f47fc4baabd6a" }
 ]
 
+# Error alerts: heartbeat /event/rssdoge -> Telegram (infra/alerts, infra/events).
+# Token: secret HEARTBEAT_TOKEN, delivered by infra workers/heartbeat/set-token.sh rssdoge.
+services = [
+    { binding = "HEARTBEAT", service = "heartbeat" }
+]
+
 [ai]
 binding = "AI"
 

@@ -1,6 +1,5 @@
 import "@cloudflare/workers-types";
 import { Router, error, json, type IRequest } from "itty-router";
-import type { Toucan } from "toucan-js";
 import config, { type AppConfig, type Env } from "./config";
 import { editorialGateDetailed } from "./ai";
 import { buildShortlist, passesQualityFloor, pruneCurationState } from "./curation";
@@ -14,14 +13,15 @@ import {
 import { KV } from "./kv";
 import { runScheduled } from "./run";
 import { buildTagStatuses, publicCandidate, renderStatusHtml } from "./status";
-import { initSentry, sortDate } from "./utils";
+import { sortDate } from "./utils";
+import { ErrorTracker, flushErrors } from "./alerts";
 import { publicDecision, resolveReview, REVIEW_SECTIONS } from "./review";
 import { JOURNAL_DAYS, JOURNAL_LIMIT } from "./journal";
 
 type Ctx = ExecutionContext & {
   config: AppConfig;
   kv: KV;
-  sentry: Toucan;
+  errors: ErrorTracker;
 };
 
 const authMiddleware = (request: IRequest, _env: Env, ctx: Ctx) => {
@@ -50,7 +50,7 @@ async function indexHandler(request: IRequest, env: Env, ctx: Ctx) {
     ctx.kv.getCurationState(),
     ctx.kv.getJournal(now).catch((err) => {
       journalUnavailable = true;
-      ctx.sentry.captureException(new Error("Failed to read decision journal", { cause: err }));
+      ctx.errors.capture({ message: "Failed to read decision journal", cause: err, stage: "storage", code: "journal_read" });
       return [];
     }),
   ]);
@@ -131,6 +131,18 @@ async function reviewHandler(request: IRequest, env: Env, ctx: Ctx) {
       limits: { max_items: ctx.config.maxItemsPerEdition, shortlist: ctx.config.shortlistSize, gate_body_chars: ctx.config.gateMaxBodyChars },
     },
   }, { headers });
+}
+
+async function errorsHandler(_request: IRequest, _env: Env, ctx: Ctx) {
+  const state = await ctx.kv.getErrorState();
+  const groups = Object.values(state.groups).sort((a, b) => b.lastAt.localeCompare(a.lastAt));
+  return json({
+    captured_at: new Date().toISOString(),
+    open: groups.filter((group) => group.status === "open").length,
+    digest_day: state.digestDay ?? null,
+    last_send_error: state.lastSendError ?? null,
+    groups,
+  }, { headers: { "cache-control": "no-store" } });
 }
 
 function bodyPreview(body: string) {
@@ -236,6 +248,7 @@ router
   .get("/version", versionHandler)
   .get("/", indexHandler)
   .get("/debug/review/:ref", authMiddleware, reviewHandler)
+  .get("/debug/errors", authMiddleware, errorsHandler)
   .post("/debug/tag/:tag", authMiddleware, debugTagHandler)
   .all("*", () => error(404));
 
@@ -244,19 +257,26 @@ export default {
     const ctx = context as Ctx;
     ctx.config = config(env);
     ctx.kv = new KV({ kv: env.RSSDOGE });
-    ctx.sentry = initSentry(request, env, ctx);
-    return router.handle(request, env, ctx).then(json).catch(error);
+    ctx.errors = new ErrorTracker();
+    const response = await router.handle(request, env, ctx).then(json).catch((err) => {
+      ctx.errors.capture({ message: `${request.method} ${new URL(request.url).pathname} failed`, cause: err, stage: "http", code: "unhandled" });
+      return error(err);
+    });
+    ctx.waitUntil(flushErrors(ctx.errors, ctx.kv, env, new Date(), { scheduled: false }));
+    return response;
   },
   async scheduled(event: ScheduledController, env: Env, context: ExecutionContext) {
     const ctx = context as Ctx;
     ctx.config = config(env);
     ctx.kv = new KV({ kv: env.RSSDOGE });
-    ctx.sentry = initSentry(event, env, ctx);
+    ctx.errors = new ErrorTracker();
     try {
       await runScheduled(event, env, ctx);
     } catch (err) {
-      ctx.sentry.captureException(new Error("scheduled() failed", { cause: err }));
+      ctx.errors.capture({ message: "scheduled() failed", cause: err, stage: "run", code: "uncaught" });
       throw err;
+    } finally {
+      await flushErrors(ctx.errors, ctx.kv, env, new Date(event.scheduledTime), { scheduled: true });
     }
   },
 };

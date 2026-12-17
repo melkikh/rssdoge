@@ -9,7 +9,9 @@ export interface Env {
   RSSDOGE: KVNamespace;
   AI: Ai;
   TELEGRAM_TOKEN: string;
-  SENTRY_DSN: string;
+  /** Service binding to the heartbeat Worker; error alerts go through its /event/rssdoge. */
+  HEARTBEAT?: Fetcher;
+  HEARTBEAT_TOKEN?: string;
   ENVIRONMENT?: string;
   BUILD_TIME?: string;
   RELEASE?: string;

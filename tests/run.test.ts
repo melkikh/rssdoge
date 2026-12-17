@@ -36,14 +36,14 @@ const result = {
 describe("ingest persistence", () => {
   it("persists the pool before cursors and seen links", async () => {
     const log: string[] = [];
-    await persistIngestResults({ kv: persistence(log), sentry: { captureException: vi.fn() } } as any, result);
+    await persistIngestResults({ kv: persistence(log), errors: { capture: vi.fn() } } as any, result);
     expect(log).toEqual(["state", "cursors", "seen", "neurons", "stats"]);
   });
 
   it("does not advance cursors when pool persistence fails", async () => {
     const log: string[] = [];
     await expect(persistIngestResults(
-      { kv: persistence(log, true), sentry: { captureException: vi.fn() } } as any,
+      { kv: persistence(log, true), errors: { capture: vi.fn() } } as any,
       result,
     )).rejects.toThrow("state failed");
     expect(log).toEqual(["state"]);
@@ -62,7 +62,7 @@ describe("scheduled decision journal", () => {
     };
     const kv = new KV({ kv: store as any });
     const config = { ...appConfig({ ENVIRONMENT: "production" } as any), feeds: { test: { url: "https://example.com/rss", kind } } };
-    const ctx = { config, kv, sentry: { captureException: vi.fn() } } as any;
+    const ctx = { config, kv, errors: { capture: vi.fn() } } as any;
     const event = { scheduledTime: now.getTime() } as ScheduledController;
     return { ctx, kv, event, store };
   }
@@ -122,7 +122,7 @@ describe("scheduled decision journal", () => {
     await expect(runScheduled(event, { AI: { run: async (model: string) => ({ response: model === ctx.config.rankModel ? '{"ids":["c1"]}' : "- Готовый текст" }) } } as any, ctx)).resolves.toBeUndefined();
     expect((await kv.getCurationState()).editions.slot).toBe(now.toISOString());
     expect((await kv.getCurationState()).candidates).toEqual([]);
-    expect(ctx.sentry.captureException).toHaveBeenCalledWith(expect.objectContaining({ message: "Failed to persist decision journal" }), expect.anything());
+    expect(ctx.errors.capture).toHaveBeenCalledWith(expect.objectContaining({ message: "Failed to persist decision journal", stage: "storage", code: "journal_write" }));
   });
 
   it("flushes send errors in finally without marking articles as published", async () => {
@@ -311,7 +311,7 @@ describe("publish failure semantics", () => {
         putCurationState: put,
         addNeuronEstimate: vi.fn(async () => 0),
       },
-      sentry: { captureException: vi.fn() },
+      errors: { capture: vi.fn() },
     } as any;
   }
 

@@ -52,13 +52,13 @@ RSSDOGE_BASE_URL=http://127.0.0.1:3000 dotenvx run -- node .claude/skills/debug/
 1. User asks why a post is empty → identify feed tag from channel (`#bruce_schneier` → `bruce_schneier`).
 2. Run debug with `--since` near post date if KV cursor is ahead.
 3. Read `pipeline.step` + `feed_raw` + `classifier` to pinpoint root cause.
-4. Cross-reference with Glitchtip (`tag:reason:...`) if needed.
+4. Cross-reference with error groups (`read.mjs errors` of the rssdoge-review skill) if needed.
 
 ## What this does NOT do
 
 - Does not send to Telegram
 - Does not advance KV cursor
-- Does not send to Glitchtip (`skipSentry`)
+- Does not record error groups or send alerts
 - Does not search by post URL (use `--since` + scan titles in output)
 
 ## Default limit

@@ -1,4 +1,4 @@
-import type { Toucan } from "toucan-js";
+import type { ErrorTracker } from "./alerts";
 import type { AppConfig, Env } from "./config";
 import type { Candidate, CurationState } from "./curation";
 import {
@@ -32,7 +32,7 @@ import { DecisionJournal, type Decision } from "./journal";
 export type RunContext = {
   config: AppConfig;
   kv: KV;
-  sentry: Toucan;
+  errors: ErrorTracker;
   journal?: DecisionJournal;
 };
 
@@ -46,7 +46,7 @@ type FetchResult = {
 
 function capture(ctx: RunContext, message: string, cause: unknown, decision?: Decision) {
   if (decision) ctx.journal?.add(decision);
-  ctx.sentry.captureException(new Error(message, { cause }), { captureContext: { extra: { details: cause } } });
+  ctx.errors.capture({ message, cause, stage: decision?.stage, code: decision?.code, source: decision?.source });
 }
 
 function article(post: { title?: string; link: string; source?: string; tag?: string }) {
@@ -637,7 +637,7 @@ export async function runScheduled(
     try {
       await ctx.kv.appendJournal(journal.entries, now);
     } catch (err) {
-      capture(ctx, "Failed to persist decision journal", err);
+      ctx.errors.capture({ message: "Failed to persist decision journal", cause: err, stage: "storage", code: "journal_write" });
     }
   }
 }
