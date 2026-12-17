@@ -121,7 +121,7 @@ export async function rankCandidatesDetailed(
               type: "array",
               items: { type: "string", enum: [...aliases.keys()] },
               maxItems: opts.maxItems,
-              // Nemotron rejects uniqueItems; inspectRankedIds enforces uniqueness locally.
+              // uniqueItems is not sent (Nemotron rejected it); inspectRankedIds enforces uniqueness locally.
             },
           },
           required: ["ids"],

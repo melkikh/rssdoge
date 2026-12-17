@@ -191,12 +191,12 @@ arXiv uses `seen[tag] = uniq((seen ∪ processed) ∩ currentFeedLinks)`. Only p
 `src/ai.ts` has three model operations:
 
 - gate: GLM 4.7 Flash, a verdict constrained by JSON Schema, up to 300 completion tokens;
-- rank: Nemotron 3 120B A12B, a JSON object with an `ids` array constrained to known candidate aliases, up to 400 tokens;
+- rank: Qwen 3.8 27B (`@cf/qwen/qwen3.8-27b`, since 2026-12-17; Nemotron 3 120B was removed from Workers AI on 2026-11-20, DeepSeek V4.1 Flash and GLM 5.3 are not available on the Workers Free plan), a JSON object with an `ids` array constrained to known candidate aliases, up to 400 tokens;
 - summary: Gemma 4 26B, sanitized Russian bullets.
 
 The models are separate `AppConfig` fields (`gateModel`, `rankModel`, `summaryModel`). Gate is the high-volume cheap filter; rank is the single expensive editorial decision; summary uses the model already proven to produce clean Russian for this corpus.
 
-Gate and rank send `response_format: { type: "json_schema", json_schema: { name, strict: true, schema } }`. Gate requires all verdict fields, integer scores from 1 to 5, and nonempty topic/reason strings. Rank allows an empty selection and constrains the array to known aliases within the edition limit. Nemotron returns an API error for `uniqueItems`, so uniqueness remains a local validation rule. Empty shortlists skip the model call. Both schemas reject extra fields. Local parsing and validation still fail closed, including on truncated output; a JSON-mode API error never triggers an unconstrained retry. Schema support has been smoke-tested on both configured models; verify compatibility before changing models or using a debug override.
+Gate and rank send `response_format: { type: "json_schema", json_schema: { name, strict: true, schema } }`. Gate requires all verdict fields, integer scores from 1 to 5, and nonempty topic/reason strings. Rank allows an empty selection and constrains the array to known aliases within the edition limit. The former rank model (Nemotron) returned an API error for `uniqueItems`, so uniqueness remains a local validation rule. Empty shortlists skip the model call. Both schemas reject extra fields. Local parsing and validation still fail closed, including on truncated output; a JSON-mode API error never triggers an unconstrained retry. Schema support has been smoke-tested on both configured models; verify compatibility before changing models or using a debug override.
 
 Reasoning models consume completion budget on hidden thinking. Keep `chat_template_kwargs: { enable_thinking: false }` on these calls. `extractContent()` supports both OpenAI-style `choices[0].message.content` and flat `response` shapes.
 

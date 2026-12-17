@@ -9,7 +9,7 @@ describe("config feeds", () => {
 
   it("uses a model specialized for each editorial stage", () => {
     expect(c.gateModel).toBe("@cf/zai-org/glm-4.7-flash");
-    expect(c.rankModel).toBe("@cf/nvidia/nemotron-3-120b-a12b");
+    expect(c.rankModel).toBe("@cf/qwen/qwen3.8-27b");
     expect(c.summaryModel).toBe("@cf/google/gemma-4-26b-a4b-it");
   });
 

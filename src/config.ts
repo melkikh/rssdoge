@@ -101,7 +101,7 @@ export default function config(env: Env): AppConfig {
   const shared = {
     telegramToken: env.TELEGRAM_TOKEN,
     gateModel: "@cf/zai-org/glm-4.7-flash",
-    rankModel: "@cf/nvidia/nemotron-3-120b-a12b",
+    rankModel: "@cf/qwen/qwen3.8-27b",
     summaryModel: "@cf/google/gemma-4-26b-a4b-it",
     minBodyChars: 100,
     maxBodyTotal: 10000,
