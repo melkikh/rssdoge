@@ -44,7 +44,7 @@ Quotas are ceilings, not targets. An empty edition is valid. There is no bare-he
 Candidate kinds:
 
 - `story`: technical blogs and discovery feeds;
-- `paper`: arXiv research, held for the Friday edition;
+- `paper`: arXiv research, eligible for every edition after passing the stricter paper gate;
 - `analysis`: Phil Venables only; requires a non-obvious thesis and concrete security consequences, not generic thought leadership.
 
 The gate returns validated JSON with `decision`, four 1–5 scores, `topic`, and `reason`. The parser tolerates prose, markdown, or reasoning tags around exactly one complete JSON object, but malformed, ambiguous, or schema-invalid output is fail-closed. A kept story needs `interest >= 4`, `evidence >= 3`, and either `novelty >= 4` or `practical >= 4`. Papers and analysis have stricter kind-specific floors in `passesQualityFloor()`.
@@ -58,37 +58,44 @@ Exact limits live in `AppConfig` in `src/config.ts`. Keep both diagrams current 
 ```mermaid
 flowchart TD
     cron["cron 0 8,12,16 mon-fri UTC"] --> sched["scheduled(): use event.scheduledTime"]
-    sched --> slot{"UTC hour"}
-    slot -->|08| stories["story ingest"]
+    sched --> state["read curation; compare scheduledTime to last completed slot"]
+    state -->|same or older slot| skip["skip; no fetch / AI / send / writes"]
+    state -->|new slot| slot{"UTC hour"}
+    slot -->|08 / 16| stories["story ingest"]
     slot -->|12| papers["paper ingest"]
-    slot -->|16| publish["publish only"]
+    stories --> read
+    papers --> read
 
-    stories --> ingest
-    papers --> ingest
-
-    subgraph ingest["ingest — no Telegram send"]
-      read["read age + seen + curation"] --> fetch["fetch lane sources concurrently"]
+    subgraph ingest["ingest — staged in memory"]
+      read["read age + seen"] --> fetch["fetch lane sources concurrently"]
       fetch --> pre["lookback + link dedup + arXiv category gate"]
       pre --> cap["round-robin cap: stories 10 / papers 10"]
       cap --> enrich["enrich discovery link pages; max 2 story pages"]
       enrich --> gate["editorial JSON gate; parse error fails closed"]
       gate --> pool["prune + add canonical-URL candidates"]
-      pool --> persist["PUT curation FIRST"]
-      persist --> cursors["then age / seen / neurons / stats"]
     end
 
-    subgraph pub["publish — no feed fetch"]
-      pstate["read + prune curation"] --> lane{"Friday?"}
-      lane -->|no| daily["daily shortlist ≤12; output 0–1"]
-      lane -->|yes| weekly["paper shortlist ≤30; output 0–3"]
-      daily --> rank["one listwise rank call"]
-      weekly --> rank
-      rank -->|empty ids| mark["mark empty edition; no send"]
+    pool --> shortlist
+    subgraph pub["publish — every slot, all candidate kinds"]
+      shortlist["mixed shortlist ≤12; ≤2 per source/topic"] --> rank["one listwise rank call; output 0–2"]
+      shortlist -->|empty| mark["stage empty slot marker; no send"]
+      rank -->|empty ids| mark
       rank --> winners["enrich selected teaser pages + summarize winners"]
       winners --> one["fit complete items into one ≤4096-char message"]
       one --> send["Telegram send once"]
-      send --> commit["remove sent candidates + mark edition"]
+      send --> commit["stage removal of sent candidates + slot marker"]
+      rank -->|invalid / error| retry["no slot marker; keep candidates"]
+      winners -->|all summaries fail| retry
+      send -->|error| retry
     end
+    commit --> persist["finally: PUT combined curation ONCE"]
+    mark --> persist
+    retry --> persist
+    persist --> cursors["only after success: age / seen / combined neurons / stats"]
+    cursors --> journal["finally: append decisions once; 14 days / 200 entries"]
+    sched -.-> failures["fetch / AI / send / storage errors"]
+    failures --> journal
+    journal --> isolated["journal failure → Glitchtip; never changes publication state"]
 ```
 
 ### Per candidate
@@ -105,26 +112,31 @@ flowchart TD
     body2 -->|yes| gate["editorialGateDetailed"]
     gate -->|error / invalid JSON| retry["silent drop this run; do not advance date cursor for tag"]
     gate -->|valid drop / below floor| processed["mark processed; no candidate"]
-    gate -->|valid keep + floor| candidate["persist candidate body excerpt + verdict"]
-    candidate --> rank["later: shortlist + rank"]
-    rank -->|not selected| wait["remain in pool until expiry"]
+    gate -->|valid keep + floor| candidate["stage candidate body excerpt + verdict"]
+    candidate --> rank["this slot: mixed shortlist + rank"]
+    rank -->|not selected| wait["persist in pool; eligible again next slot until expiry"]
     rank -->|selected| summary["optional full-page enrich → summary"]
     summary -->|empty / error| fail["increment attempts; remove after 2; never send header"]
-    summary -->|valid bullets| send["eligible for the single digest message"]
+    summary -->|valid bullets| send["eligible for this slot's single digest message; 0–2 items"]
+    send --> persist["persist combined pool + successful slot after send"]
+    processed -.-> log["journal: blog gate reasons; paper gate counts only"]
+    retry -.-> errors["journal: stage + model + safe diagnostic; raw output only in Glitchtip"]
+    fail -.-> errors
+    wait -.-> final["journal: only ranked candidates are marked not selected; no invented rank reason"]
 ```
 
 ## Schedule and cadence
 
 The cron is `0 8,12,16 * * mon-fri` (UTC):
 
-- 08:00: ingest all core/discovery/analysis sources plus three deterministically rotated scouts;
-- 12:00: ingest paper sources only;
-- 16:00 Monday–Thursday: daily story/analysis edition, 0–1 item initially;
-- 16:00 Friday: research edition, 0–3 papers.
+- 08:00 and 16:00: ingest all core/discovery/analysis sources plus three deterministically rotated scouts, then publish;
+- 12:00: ingest paper sources, then publish.
 
-The publisher may select nothing. All selected items are packed into one Telegram message; a complete item that does not fit remains in the pool rather than creating a second notification.
+Every slot ranks the entire retained pool, including both blogs/analysis and papers, and publishes **0–2 total items**. There is no Friday-only paper edition or daily publication cap. This allows at most three messages and six materials per weekday, at 11:00, 15:00 and 19:00 Moscow time. Weekends remain idle. Quality floors, model choices and editorial prompts are unchanged; increasing the ceiling does not make it a target.
 
-Slots are separated by hours because Cloudflare KV limits writes to the same key. Always branch on `event.scheduledTime`, not wall-clock time.
+The publisher may select nothing. All selected items are packed into one Telegram message; a complete item that does not fit remains in the pool rather than creating a second notification. The mixed shortlist admits at most two candidates per source and topic, so arXiv cannot fill it by volume.
+
+The completed edition marker is `editions.slot`, the exact ISO timestamp from `event.scheduledTime`. Equal or older scheduled slots are skipped before ingestion, including successfully empty slots. Legacy `daily`/`research` markers are preserved for compatibility but no longer control publication. Slot checks are KV best effort, not a lock for concurrently delivered invocations. Always use scheduled time, never wall-clock time, for edition identity and lane selection.
 
 ## Source catalog
 
@@ -148,23 +160,23 @@ arXiv is high-recall, low-precision input, never a direct publishing source. It 
 - link dedup because daily publication dates and re-announcements make a date cursor unreliable;
 - abstract-only gate/ranking/summary (`readPdf` is off);
 - PDF display links only;
-- a separate 9-day paper pool and Friday listwise ranking.
+- 9-day candidate retention and the same per-slot listwise ranking as blogs.
 
 Reassess its yield after four weeks. If selected papers are rare or already found through blogs/discovery, removing arXiv is better than continually tuning a weak prior. If top-venue coverage is missing, prefer one academic API adapter with venue filters over four conference HTML scrapers.
 
 ## Curation state and failure semantics
 
-One `curation` KV value contains versioned candidates, recent publications, cumulative per-source funnel counters, and daily/research edition markers. Retention is 3 days for stories/analysis, 9 days for papers, and 14 days for published IDs/topics. Canonical URLs deduplicate the pool. The status JSON exposes fetched/evaluated/kept/dropped/invalid/published counts so weak scout sources can be removed from evidence rather than intuition.
+One `curation` KV value contains versioned candidates, recent publications, cumulative per-source funnel counters, and the last completed cron slot. Retention is 3 days for stories/analysis, 9 days for papers, and 14 days for published IDs/topics. Canonical URLs deduplicate the pool. The status JSON exposes fetched/evaluated/kept/dropped/invalid/published counts so weak scout sources can be removed from evidence rather than intuition.
 
 Ordering is intentional:
 
-1. write the candidate pool;
-2. only after that succeeds, advance date cursors and link `seen`;
-3. persist neuron estimates and feed stats.
+1. prepare ingestion and publication changes in memory; send at most once;
+2. in `finally`, write the combined candidate pool/publication state once, including new candidates when send or rank fails;
+3. only after that succeeds, advance date cursors and link `seen`, then persist the combined neuron estimate and feed stats.
 
 If the curation write fails, the source item is retried. A valid gate drop is marked processed. A gate exception or invalid JSON leaves the date cursor for that tag untouched; this may repeat other items from the same feed, but pool dedup prevents duplicate candidates.
 
-Send failure leaves candidates and the edition marker unchanged. Send success followed by state-write failure can duplicate the edition on retry; this is preferable to silent loss and is captured by the scheduled wrapper.
+Send failure retains unsent candidates and does not mark the slot completed; independently accumulated summary failures are still saved. Send success followed by state-write failure can duplicate the edition on retry; this is preferable to silent loss and is captured by the scheduled wrapper. Confirmed-send journal entries precede persistence, while empty/completed edition and candidate-removal journal entries are emitted only after the curation write succeeds.
 
 Summary failures never become bare headers. A selected candidate is removed after two failed summary attempts.
 
@@ -178,11 +190,13 @@ arXiv uses `seen[tag] = uniq((seen ∪ processed) ∩ currentFeedLinks)`. Only p
 
 `src/ai.ts` has three model operations:
 
-- gate: GLM 4.7 Flash, JSON output, up to 300 completion tokens;
-- rank: Nemotron 3 120B A12B, one JSON array of known candidate IDs, up to 400 tokens;
+- gate: GLM 4.7 Flash, a verdict constrained by JSON Schema, up to 300 completion tokens;
+- rank: Nemotron 3 120B A12B, a JSON object with an `ids` array constrained to known candidate aliases, up to 400 tokens;
 - summary: Gemma 4 26B, sanitized Russian bullets.
 
 The models are separate `AppConfig` fields (`gateModel`, `rankModel`, `summaryModel`). Gate is the high-volume cheap filter; rank is the single expensive editorial decision; summary uses the model already proven to produce clean Russian for this corpus.
+
+Gate and rank send `response_format: { type: "json_schema", json_schema: { name, strict: true, schema } }`. Gate requires all verdict fields, integer scores from 1 to 5, and nonempty topic/reason strings. Rank allows an empty selection and constrains the array to known aliases within the edition limit. Nemotron returns an API error for `uniqueItems`, so uniqueness remains a local validation rule. Empty shortlists skip the model call. Both schemas reject extra fields. Local parsing and validation still fail closed, including on truncated output; a JSON-mode API error never triggers an unconstrained retry. Schema support has been smoke-tested on both configured models; verify compatibility before changing models or using a debug override.
 
 Reasoning models consume completion budget on hidden thinking. Keep `chat_template_kwargs: { enable_thinking: false }` on these calls. `extractContent()` supports both OpenAI-style `choices[0].message.content` and flat `response` shapes.
 
@@ -194,14 +208,16 @@ Important Cloudflare free-tier constraints:
 
 | Limit | Design response |
 |-------|-----------------|
-| 50 external subrequests/invocation | split story and paper ingest; cap each lane at 10 gate calls |
+| 50 external subrequests/invocation | ingest one lane per slot; ≤10 gates, 1 rank, ≤2 summaries |
 | 10k Workers AI neurons/day | gate/rank are small; summarize only winners; one counter update/run |
 | Telegram 4096 UTF-16 code units | fit at most one complete message; truncate an oversized single item |
 | KV same-key write rate | one curation write per slot; slots are four hours apart |
 
-A story ingest is roughly 14 feed fetches + at most 10 gates + at most two `fetch`/`toMarkdown` enrichments + KV bookkeeping, which stays below the 50-subrequest ceiling. Recalculate before adding feeds, raising caps, or adding an enrichment stage.
+A story slot conservatively budgets 14 feed fetches + 10 gates + 4 discovery enrichment calls (`fetch`/`toMarkdown`) + 1 rank + 2 summaries + 4 winner enrichment calls + 1 Telegram send = 36 non-KV operations before redirects/error reporting. KV bookkeeping is at most 12 operations (one curation read/write, age and seen reads, cursor read/write, neuron read/write, stats read/write, journal read/write). Internal services have a separate 1,000-operation allowance; even counting all operations together gives 48 in the normal story path. Paper slots have one feed and no pre-gate enrichment. Redirects and error reporting can add requests, so this is a sizing estimate, not a hard runtime guarantee. Recalculate before adding feeds or raising caps. See [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) and [KV limits](https://developers.cloudflare.com/kv/platform/limits/).
 
 KV neuron accounting is an estimate, not billing truth. It is batched per run so a per-post read/write loop cannot consume the subrequest budget.
+
+The decision journal adds one KV read and one write per cron invocation, in its own `finally` block, not per candidate. The status page adds one read. These fit within the existing per-lane caps.
 
 ## Errors and observability
 
@@ -211,9 +227,27 @@ Historical identifiers say Sentry (`initSentry`, `sentry`, `SENTRY_DSN`), but th
 
 ## Status and debug endpoints
 
-`GET /` is public. It shows feed health, neuron estimate, story/paper pool sizes, and last edition keys. `?format=json` returns the same operational data.
+`GET /` is public. The main view shows one row per canonical article URL, combining the latest journal outcome with current candidates: source → article → inline, labelled 1–5 scores → result. A newer outcome can reuse earlier gate scores; these are explicitly initial model scores, not rank scores. “Waiting for selection” is shown only for candidates still present, never inferred from an old keep/omission event. The page explains that all kinds compete at each of the three weekday slots. Compact cards show ingest/publication outcomes, pending counts, errors, and estimated neurons; source health remains collapsible below the article list. An old article is not treated as a broken feed. Times are displayed in Moscow time; the error counter uses UTC days and links to errors across all sources. The status JSON adds `curation.last_slot`; legacy `last_daily`/`last_research` fields remain historical only.
+
+The default source filter is blogs/discovery/analysis without arXiv. One-click tabs select blogs, arXiv, or all; the source dropdown selects an individual feed and applies immediately. HTML filters: `source=blogs|arxiv|all|<tag>` (empty means `blogs`) and `view=decisions|pending|published|rejected|errors|all`. `all` keeps the chronological event journal, including paper aggregates and run summaries; `errors` keeps all error events rather than collapsing per article. `?format=json` remains unfiltered and preserves existing operational fields plus `decisions`, `journal_available`, and public candidate metadata (never bodies).
+
+`src/journal.ts` keeps at most 200 newest entries from the last 14 days in the separate KV key `decisions`. Read-time filtering hides expired records even without another cron; writes prune them and reset a 14-day key TTL. Repeated errors for the same article/source, stage, model, diagnostic and UTC day share a row with a count and first/last timestamps. The daily boundary prevents recurring errors from preserving old history indefinitely. History starts after deployment; old decisions cannot be reconstructed.
+
+Blog/analysis gate decisions retain the model's reason and the actual failed quality thresholds. Paper ingestion records a per-source count summary; only final-shortlist paper outcomes and technical errors get individual records. Valid rank omissions mean “not selected for this edition,” never a permanent rejection; rank currently returns IDs only, so the page labels the initial gate explanation separately. Shortlist omissions and unprocessed overflow are not presented as editorial rejections. Candidate expiry and repeated summary failure are distinguished from editorial decisions.
+
+Every scheduled run buffers journal records and flushes once in `finally`, including rank/send/storage failures. Journal failure is captured independently and cannot roll back an edition or advance a cursor. A successful Telegram send is recorded before curation persistence, so a subsequent persistence failure remains visible alongside the actual send. If the journal cannot be read, the page shows an explicit unavailable banner rather than implying zero errors.
+
+AI diagnostics distinguish empty/truncated output, JSON syntax/ambiguity and specific schema fields or invalid rank IDs. Truncated gate/rank output fails closed. Public journal entries contain only bounded article metadata, validated gate verdicts and controlled error descriptions; raw outputs (up to 4k characters), finish reasons and exceptions are attached to Glitchtip events. All public HTML text is escaped and article links accept HTTP(S) only. Debug requests do not write journal entries.
 
 `POST /debug/tag/:tag` is authenticated in production and open in development. It fetches recent entries, enriches discovery link pages when configured, runs only the new editorial gate, and returns the verdict plus `would_pool`. It never sends, mutates KV, ranks, or summarizes. Query parameters: `since`, `limit` (1–10), and `model` for a gate-model override.
+
+### Discussion references
+
+The status page displays stable article references (`A-` plus seven base-36 characters), system-event references (`E-`), and section references `S1`–`S6`. Article references derive from canonical URLs, not row positions, sources, filters, or outcomes. Event references exclude the last occurrence time and count so grouped errors retain their reference. References are computed on read, with no new KV keys, counters, or writes. A hash collision returns HTTP 409 instead of choosing an article. Clicking a reference silently copies its plain value to the clipboard without navigating or showing a confirmation. Repeated journal rows share the reference but not duplicate HTML anchor IDs.
+
+Public `?format=json` includes `review_id` on candidates and decisions, `event_id` on decisions, `review_sections`, and `captured_at`. Bodies remain private. `GET /debug/review/:ref` uses the same production Bearer authentication as the tag debug endpoint and returns `Cache-Control: no-store`. It reads the retained candidate excerpt, publication records, matching journal history, current shortlist, and the queried deployment's current prompts/models. It never fetches articles, calls AI, sends Telegram, or writes KV/journal state. Missing references return 404; missing history is reported explicitly and is not treated as proof that an article was rejected or published.
+
+The current shortlist and prompts do not reconstruct a past rank call. Rejected bodies, old prompts, raw model responses, and generated summaries are not archived by this feature. Retention remains unchanged. Discuss references through the local `rssdoge-review` skill, maintained at `/Users/melkikh/proj/skills/rssdoge-review` and connected through `.agents/skills/rssdoge-review`. Questions and feedback stay in chat; prompt changes follow the user's request, not the mere presence of a comment.
 
 ## Running locally
 

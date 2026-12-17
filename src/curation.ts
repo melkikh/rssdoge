@@ -49,6 +49,7 @@ export type CurationState = {
   published: PublishedCandidate[];
   sourceStats: Record<string, SourceCurationStats>;
   editions: {
+    slot?: string;
     daily?: string;
     research?: string;
   };
@@ -84,16 +85,23 @@ export function addSourceStats(
   return { ...state, sourceStats };
 }
 
-function parseJsonObject(raw: string): Record<string, unknown> | null {
+export type OutputIssue = { code: string; message: string };
+type Parsed<T> = { value: T; issue?: undefined } | { value: null; issue: OutputIssue };
+
+function invalid(code: string, message: string): { value: null; issue: OutputIssue } {
+  return { value: null, issue: { code, message } };
+}
+
+function parseJsonObject(raw: string): Parsed<Record<string, unknown>> {
+  if (!raw.trim()) return invalid("empty", "Модель вернула пустой ответ.");
   const trimmed = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
   try {
     const value = JSON.parse(trimmed);
     return value && typeof value === "object" && !Array.isArray(value)
-      ? value as Record<string, unknown>
-      : null;
+      ? { value: value as Record<string, unknown> }
+      : invalid("object_required", "Ожидался JSON-объект.");
   } catch {
-    // Some models wrap an otherwise valid answer in prose, markdown, or reasoning tags.
-    // Accept exactly one complete object; ambiguous or malformed output stays fail-closed.
+    // Accept one wrapped object, but never salvage a fragment of malformed output.
     const objects: Record<string, unknown>[] = [];
     let start = -1;
     let depth = 0;
@@ -122,13 +130,14 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
           if (value && typeof value === "object" && !Array.isArray(value)) {
             objects.push(value as Record<string, unknown>);
           }
-        } catch {
-          // Keep scanning: a later complete object may still be the model's answer.
-        }
+        } catch { return invalid("json_syntax", "Некорректный синтаксис JSON."); }
         start = -1;
       }
     }
-    return objects.length === 1 ? objects[0] : null;
+    if (start >= 0 || objects.length === 0) return invalid("json_syntax", "JSON отсутствует или не завершён.");
+    return objects.length === 1
+      ? { value: objects[0] }
+      : invalid("ambiguous", "Ответ содержит несколько JSON-объектов.");
   }
 }
 
@@ -139,24 +148,47 @@ function score(value: unknown): number | null {
 }
 
 export function parseEditorialVerdict(raw: string): EditorialVerdict | null {
-  const value = parseJsonObject(raw);
-  if (!value || (value.decision !== "keep" && value.decision !== "drop")) return null;
+  return inspectEditorialVerdict(raw).value;
+}
+
+export function inspectEditorialVerdict(raw: string): Parsed<EditorialVerdict> {
+  const parsed = parseJsonObject(raw);
+  if (!parsed.value) return parsed;
+  const value = parsed.value;
+  if (value.decision !== "keep" && value.decision !== "drop") {
+    return invalid("schema_decision", "Поле decision должно быть keep или drop.");
+  }
+  for (const key of ["interest", "novelty", "practical", "evidence"]) {
+    if (score(value[key]) === null) return invalid(`schema_${key}`, `Поле ${key} должно быть целым числом 1–5.`);
+  }
   const interest = score(value.interest);
   const novelty = score(value.novelty);
   const practical = score(value.practical);
   const evidence = score(value.evidence);
   const topic = typeof value.topic === "string" ? value.topic.trim() : "";
   const reason = typeof value.reason === "string" ? value.reason.trim() : "";
-  if (interest === null || novelty === null || practical === null || evidence === null) return null;
-  if (!topic || !reason) return null;
-  return { decision: value.decision, interest, novelty, practical, evidence, topic, reason };
+  if (!topic) return invalid("schema_topic", "Поле topic должно быть непустой строкой.");
+  if (!reason) return invalid("schema_reason", "Поле reason должно быть непустой строкой.");
+  return { value: { decision: value.decision, interest: interest!, novelty: novelty!, practical: practical!, evidence: evidence!, topic, reason } };
 }
 
 export function passesQualityFloor(kind: CandidateKind, verdict: EditorialVerdict): boolean {
-  if (verdict.decision !== "keep" || verdict.interest < 4 || verdict.evidence < 3) return false;
-  if (kind === "paper") return verdict.novelty >= 4 && verdict.practical >= 4;
-  if (kind === "analysis") return verdict.novelty >= 4 && verdict.practical >= 3;
-  return verdict.novelty >= 4 || verdict.practical >= 4;
+  return qualityRejection(kind, verdict) === null;
+}
+
+export function qualityRejection(kind: CandidateKind, v: EditorialVerdict): string | null {
+  if (v.decision === "drop") return `Отказ gate: ${v.reason}`;
+  const below: string[] = [];
+  if (v.interest < 4) below.push(`интерес ${v.interest}/5 < 4`);
+  if (v.evidence < 3) below.push(`доказательность ${v.evidence}/5 < 3`);
+  if (kind === "story") {
+    if (v.novelty < 4 && v.practical < 4) below.push(`новизна ${v.novelty}/5 и практичность ${v.practical}/5 < 4`);
+  } else {
+    if (v.novelty < 4) below.push(`новизна ${v.novelty}/5 < 4`);
+    const floor = kind === "paper" ? 4 : 3;
+    if (v.practical < floor) below.push(`практичность ${v.practical}/5 < ${floor}`);
+  }
+  return below.length ? `Ниже порога: ${below.join("; ")}.` : null;
 }
 
 export function canonicalCandidateId(link: string): string {
@@ -213,11 +245,9 @@ function candidateScore(candidate: Candidate): number {
 
 export function buildShortlist(
   state: CurationState,
-  kind: "daily" | "research",
   limit: number,
 ): Candidate[] {
-  const eligible = state.candidates
-    .filter((candidate) => kind === "research" ? candidate.kind === "paper" : candidate.kind !== "paper")
+  const eligible = [...state.candidates]
     .sort((a, b) => candidateScore(b) - candidateScore(a)
       || new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime()
       || a.id.localeCompare(b.id));
@@ -225,10 +255,9 @@ export function buildShortlist(
   const sourceCount = new Map<string, number>();
   const topicCount = new Map<string, number>();
   const result: Candidate[] = [];
-  const sourceLimit = kind === "research" ? limit : 2;
   for (const candidate of eligible) {
     const topic = candidate.verdict.topic.toLocaleLowerCase();
-    if ((sourceCount.get(candidate.source) ?? 0) >= sourceLimit) continue;
+    if ((sourceCount.get(candidate.source) ?? 0) >= 2) continue;
     if ((topicCount.get(topic) ?? 0) >= 2) continue;
     result.push(candidate);
     sourceCount.set(candidate.source, (sourceCount.get(candidate.source) ?? 0) + 1);
@@ -239,36 +268,29 @@ export function buildShortlist(
 }
 
 export function parseRankedIds(raw: string, allowed: Set<string>, max: number): string[] | null {
-  const value = parseJsonObject(raw);
-  if (!value || !Array.isArray(value.ids)) return null;
+  return inspectRankedIds(raw, allowed, max).value;
+}
+
+export function inspectRankedIds(raw: string, allowed: Set<string>, max: number): Parsed<string[]> {
+  const parsed = parseJsonObject(raw);
+  if (!parsed.value) return parsed;
+  const value = parsed.value;
+  if (!Array.isArray(value.ids)) return invalid("schema_ids", "Поле ids должно быть массивом.");
   const ids: string[] = [];
   const seen = new Set<string>();
   for (const id of value.ids) {
-    if (typeof id !== "string" || !allowed.has(id) || seen.has(id)) return null;
+    if (typeof id !== "string" || !allowed.has(id)) return invalid("unknown_id", "В ids есть неизвестный ID.");
+    if (seen.has(id)) return invalid("duplicate_id", "В ids есть повторяющийся ID.");
     ids.push(id);
     seen.add(id);
   }
-  return ids.length <= max ? ids : null;
-}
-
-export function utcDateKey(date: Date): string {
-  return date.toISOString().slice(0, 10);
-}
-
-export function isoWeekKey(date: Date): string {
-  const day = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
-  const weekDay = day.getUTCDay() || 7;
-  day.setUTCDate(day.getUTCDate() + 4 - weekDay);
-  const yearStart = new Date(Date.UTC(day.getUTCFullYear(), 0, 1));
-  const week = Math.ceil((((day.getTime() - yearStart.getTime()) / DAY_MS) + 1) / 7);
-  return `${day.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
+  return ids.length <= max ? { value: ids } : invalid("too_many_ids", "Выбрано больше статей, чем допускает лимит.");
 }
 
 export function removePublished(
   state: CurationState,
   candidates: Candidate[],
   now: Date,
-  edition: "daily" | "research",
 ): CurationState {
   const ids = new Set(candidates.map((candidate) => candidate.id));
   const publishedAt = now.toISOString();
@@ -287,7 +309,7 @@ export function removePublished(
     ],
     editions: {
       ...state.editions,
-      [edition]: edition === "daily" ? utcDateKey(now) : isoWeekKey(now),
+      slot: now.toISOString(),
     },
   };
   const publishedBySource: Record<string, Partial<SourceCurationStats>> = {};

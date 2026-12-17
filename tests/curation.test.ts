@@ -4,7 +4,6 @@ import {
   buildShortlist,
   canonicalCandidateId,
   emptyCurationState,
-  isoWeekKey,
   parseEditorialVerdict,
   parseRankedIds,
   passesQualityFloor,
@@ -55,6 +54,8 @@ describe("editorial verdict", () => {
     expect(parseEditorialVerdict(`<think>brief check</think>\n${json}`)).toEqual(verdict);
     expect(parseEditorialVerdict(`${json}\n${json}`)).toBeNull();
     expect(parseEditorialVerdict(`Result: ${json.slice(0, -1)}`)).toBeNull();
+    expect(parseEditorialVerdict(`${json}\n{"unfinished":`)).toBeNull();
+    expect(parseEditorialVerdict(`{broken}\n${json}`)).toBeNull();
   });
 
   it.each([
@@ -74,12 +75,12 @@ describe("curation pool", () => {
     expect(id).toBe("https://example.com/post");
     let state = addCandidates(emptyCurationState(), [candidate(id), candidate(id)]);
     expect(state.candidates).toHaveLength(1);
-    state = removePublished(state, state.candidates, new Date("2026-09-27T16:00:00Z"), "daily");
+    state = removePublished(state, state.candidates, new Date("2026-09-27T16:00:00Z"));
     expect(addCandidates(state, [candidate(id)]).candidates).toHaveLength(0);
     expect(state.sourceStats.source.published).toBe(1);
   });
 
-  it("expires stories after 7 days, papers after 21, and publication history after 30", () => {
+  it("expires stories after 3 days, papers after 9, and publication history after 14", () => {
     const now = new Date("2026-09-30T00:00:00Z");
     const state = {
       ...emptyCurationState(),
@@ -102,16 +103,15 @@ describe("curation pool", () => {
     expect(state.candidates).toEqual([]);
   });
 
-  it("shortlists the requested lane and caps repeated sources", () => {
+  it("ranks all kinds together while capping repeated sources and topics", () => {
     const state = {
       ...emptyCurationState(),
       candidates: [
         candidate("a"), candidate("b"), candidate("c"),
-        candidate("paper", { kind: "paper", source: "arxiv" }),
+        candidate("paper", { kind: "paper", source: "arxiv", verdict: { ...verdict, topic: "browser" } }),
       ],
     };
-    expect(buildShortlist(state, "daily", 10).map((item) => item.id)).toEqual(["a", "b"]);
-    expect(buildShortlist(state, "research", 10).map((item) => item.id)).toEqual(["paper"]);
+    expect(buildShortlist(state, 10).map((item) => item.id)).toEqual(["a", "b", "paper"]);
   });
 });
 
@@ -125,7 +125,8 @@ describe("rank result and editions", () => {
     expect(parseRankedIds('{"ids":["a","b"]}', allowed, 1)).toBeNull();
   });
 
-  it("uses an ISO week key across a year boundary", () => {
-    expect(isoWeekKey(new Date("2027-01-01T16:00:00Z"))).toBe("2026-W53");
+  it("marks the exact cron slot, not the entire day or week", () => {
+    const state = removePublished(emptyCurationState(), [], new Date("2027-01-01T12:00:00Z"));
+    expect(state.editions).toEqual({ slot: "2027-01-01T12:00:00.000Z" });
   });
 });

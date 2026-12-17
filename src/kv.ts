@@ -1,5 +1,6 @@
 import type { CurationState } from "./curation";
 import { emptyCurationState } from "./curation";
+import { JOURNAL_DAYS, mergeJournal, recentJournal, type JournalEntry } from "./journal";
 
 export interface FeedStat {
   lastRunAt: string;
@@ -97,6 +98,19 @@ export class KV {
 
   async putCurationState(state: CurationState): Promise<void> {
     await this.kv.put("curation", JSON.stringify(state));
+  }
+
+  async getJournal(now = new Date()): Promise<JournalEntry[]> {
+    const entries = await this.kv.get("decisions", { type: "json" });
+    return recentJournal(Array.isArray(entries) ? entries : [], now);
+  }
+
+  async appendJournal(entries: JournalEntry[], now: Date): Promise<void> {
+    if (entries.length === 0) return;
+    const previous = await this.getJournal(now);
+    await this.kv.put("decisions", JSON.stringify(mergeJournal(previous, entries, now)), {
+      expirationTtl: JOURNAL_DAYS * 86_400,
+    });
   }
 
   async updateStats(update: {

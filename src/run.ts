@@ -6,13 +6,11 @@ import {
   addSourceStats,
   buildShortlist,
   canonicalCandidateId,
-  isoWeekKey,
-  passesQualityFloor,
+  qualityRejection,
   prepareBodyExcerpt,
   pruneCurationState,
   recordSummaryFailures,
   removePublished,
-  utcDateKey,
 } from "./curation";
 import { editorialGateDetailed, rankCandidatesDetailed, summarizePostDetailed } from "./ai";
 import type { Post } from "./feed";
@@ -29,11 +27,13 @@ import {
 import { KV } from "./kv";
 import { Telegram } from "./telegram";
 import { chunkParts, createPostMarkdown, TELEGRAM_MAX_MESSAGE } from "./utils";
+import { DecisionJournal, type Decision } from "./journal";
 
 export type RunContext = {
   config: AppConfig;
   kv: KV;
   sentry: Toucan;
+  journal?: DecisionJournal;
 };
 
 type FetchResult = {
@@ -41,10 +41,38 @@ type FetchResult = {
   failedTags: Set<string>;
   feedLinksByTag: Record<string, string[]>;
   offtopicByTag: Record<string, number>;
+  availableByTag: Record<string, number>;
 };
 
-function capture(ctx: RunContext, message: string, cause: unknown) {
-  ctx.sentry.captureException(new Error(message, { cause }));
+function capture(ctx: RunContext, message: string, cause: unknown, decision?: Decision) {
+  if (decision) ctx.journal?.add(decision);
+  ctx.sentry.captureException(new Error(message, { cause }), { captureContext: { extra: { details: cause } } });
+}
+
+function article(post: { title?: string; link: string; source?: string; tag?: string }) {
+  return { title: post.title, link: post.link, source: post.source ?? post.tag };
+}
+
+async function saveCuration(ctx: RunContext, state: CurationState) {
+  try {
+    await ctx.kv.putCurationState(state);
+  } catch (err) {
+    capture(ctx, "Failed to persist curation", err, {
+      stage: "storage", outcome: "error", code: "curation_write", reason: "Не удалось сохранить пул и состояние выпуска. Возможен повтор обработки или отправки.",
+    });
+    throw err;
+  }
+}
+
+function pruneForRun(state: CurationState, ctx: RunContext, now: Date): CurationState {
+  const pruned = pruneCurationState(state, now);
+  const retained = new Set(pruned.candidates.map((candidate) => candidate.id));
+  for (const candidate of state.candidates) {
+    if (candidate.kind !== "paper" && !retained.has(candidate.id)) ctx.journal?.add({
+      ...article(candidate), stage: "pool", outcome: "expired", reason: "Истёк срок хранения в пуле: 3 дня. Статья не опубликована.",
+    });
+  }
+  return pruned;
 }
 
 async function persistNeurons(ctx: RunContext, delta: number) {
@@ -52,7 +80,9 @@ async function persistNeurons(ctx: RunContext, delta: number) {
   try {
     await ctx.kv.addNeuronEstimate(delta);
   } catch (err) {
-    capture(ctx, "Failed to persist neuron estimate", err);
+    capture(ctx, "Failed to persist neuron estimate", err, {
+      stage: "storage", outcome: "error", code: "neurons_write", reason: "Не удалось сохранить оценку расхода neurons.",
+    });
   }
 }
 
@@ -70,6 +100,7 @@ async function fetchSources(
   const failedTags = new Set<string>();
   const feedLinksByTag: Record<string, string[]> = {};
   const offtopicByTag: Record<string, number> = {};
+  const availableByTag: Record<string, number> = {};
   const floor = now.getTime() - ctx.config.maxLookbackDays * 86_400_000;
   const results = await Promise.all(sources.map(async ([tag, feed]) => {
     const cursor = ages[tag] ? new Date(ages[tag]).getTime() : 0;
@@ -88,14 +119,17 @@ async function fetchSources(
         ? relevant.filter((post) => !(seen[tag] ?? []).includes(post.link))
         : relevant;
       const ordered = [...unseen].sort((a, b) => b.date.getTime() - a.date.getTime());
+      availableByTag[tag] = ordered.length;
       return feed.maxItems === undefined ? ordered : ordered.slice(0, feed.maxItems);
     } catch (err) {
       failedTags.add(tag);
-      capture(ctx, `Failed to fetch '${tag}' feed`, err);
+      capture(ctx, `Failed to fetch '${tag}' feed`, err, {
+        source: tag, stage: "fetch", outcome: "error", code: "fetch_failed", reason: "Не удалось получить или разобрать RSS. Источник будет проверен следующим запуском.",
+      });
       return [];
     }
   }));
-  return { posts: results.flat(), failedTags, feedLinksByTag, offtopicByTag };
+  return { posts: results.flat(), failedTags, feedLinksByTag, offtopicByTag, availableByTag };
 }
 
 export function roundRobinPosts(posts: Post[], limit: number, tagOrder: string[] = []): Post[] {
@@ -143,52 +177,58 @@ function cursorUpdates(
   return updates;
 }
 
-type IngestPersistence = {
+type PublicationBatch = {
   state: CurationState;
+  neuronDelta: number;
+  afterSave: Decision[];
+};
+
+type IngestPersistence = PublicationBatch & {
   cursors: Record<string, Date>;
   processedLinks: Record<string, string[]>;
   feedLinks: Record<string, string[]>;
-  neuronDelta: number;
   stats: Parameters<KV["updateStats"]>[0];
 };
 
 export async function persistIngestResults(ctx: RunContext, result: IngestPersistence): Promise<void> {
-  await ctx.kv.putCurationState(result.state);
+  await saveCuration(ctx, result.state);
+  for (const decision of result.afterSave) ctx.journal?.add(decision);
 
   if (Object.keys(result.cursors).length > 0) {
     try {
       await ctx.kv.updateValues(result.cursors);
     } catch (err) {
-      capture(ctx, "Failed to persist date cursors", err);
+      capture(ctx, "Failed to persist date cursors", err, {
+        stage: "storage", outcome: "error", code: "cursor_write", reason: "Не удалось сохранить позиции в RSS; возможна повторная обработка.",
+      });
     }
   }
   if (Object.keys(result.feedLinks).length > 0) {
     try {
       await ctx.kv.updateSeen(result.processedLinks, result.feedLinks);
     } catch (err) {
-      capture(ctx, "Failed to persist seen links", err);
+      capture(ctx, "Failed to persist seen links", err, {
+        stage: "storage", outcome: "error", code: "seen_write", reason: "Не удалось сохранить обработанные ссылки; возможна повторная обработка.",
+      });
     }
   }
-  if (result.neuronDelta > 0) {
-    try {
-      await ctx.kv.addNeuronEstimate(result.neuronDelta);
-    } catch (err) {
-      capture(ctx, "Failed to persist neuron estimate", err);
-    }
-  }
+  await persistNeurons(ctx, result.neuronDelta);
   try {
     await ctx.kv.updateStats(result.stats);
   } catch (err) {
-    capture(ctx, "Failed to persist stats", err);
+    capture(ctx, "Failed to persist stats", err, {
+      stage: "storage", outcome: "error", code: "stats_write", reason: "Не удалось сохранить статистику источников.",
+    });
   }
 }
 
-export async function ingest(
+async function ingest(
   env: Env,
   ctx: RunContext,
   now: Date,
   lane: "story" | "paper",
-): Promise<void> {
+  storedState: CurationState,
+): Promise<IngestPersistence> {
   const laneSources = Object.entries(ctx.config.feeds)
     .map(([tag, entry]) => [tag, resolveFeed(entry)] as [string, ResolvedFeed])
     .filter(([, feed]) => lane === "paper" ? feed.kind === "paper" : feed.kind !== "paper");
@@ -200,10 +240,9 @@ export async function ingest(
     const rotated = [...scouts.slice(offset), ...scouts.slice(0, offset)];
     sources = [...stable, ...rotated.slice(0, ctx.config.scoutSourcesPerRun)];
   }
-  const [ages, seen, storedState] = await Promise.all([
+  const [ages, seen] = await Promise.all([
     ctx.kv.getAll(),
     ctx.kv.getSeen(),
-    ctx.kv.getCurationState(),
   ]);
   const fetched = await fetchSources(ctx, sources, ages, seen, now);
   const maxPosts = lane === "paper" ? ctx.config.paperIngestMaxPosts : ctx.config.storyIngestMaxPosts;
@@ -249,9 +288,17 @@ export async function ingest(
         budget: enrichBudget,
       });
       if (enriched.success) body = enriched.body;
+      else if (enriched.reason !== "budget") ctx.journal?.add({
+        ...article(post), stage: "enrich", outcome: "error", code: enriched.reason,
+        reason: "Не удалось получить текст страницы. Для gate используется доступный текст RSS.",
+      });
     }
     if (!post.title || !post.link || body.length < ctx.config.minBodyChars) {
       sourceStats[post.tag].dropped++;
+      if (feed.kind !== "paper") ctx.journal?.add({
+        ...article(post), stage: "gate", outcome: "rejected",
+        reason: !post.title || !post.link ? "В RSS нет заголовка или ссылки." : `Недостаточно текста: ${body.length} символов, нужно ≥${ctx.config.minBodyChars}.`,
+      });
       markProcessed();
       continue;
     }
@@ -271,15 +318,29 @@ export async function ingest(
       if (!gate.verdict) {
         sourceStats[post.tag].invalid++;
         processingFailedTags.add(post.tag);
-        capture(ctx, `Editorial gate returned an invalid verdict for '${post.title}' [${post.tag}]`, gate.rawOutput);
+        capture(ctx, `Editorial gate returned an invalid verdict for '${post.title}' [${post.tag}]`, {
+          rawOutput: gate.rawOutput.slice(0, 4000), finishReason: gate.finishReason,
+        }, {
+          ...article(post), stage: "gate", outcome: "error", model: ctx.config.gateModel,
+          code: gate.issue?.code ?? "invalid_verdict", reason: gate.issue?.message ?? "Ответ gate не прошёл проверку схемы.",
+        });
         continue;
       }
       markProcessed();
-      if (!passesQualityFloor(feed.kind, gate.verdict)) {
+      const rejection = qualityRejection(feed.kind, gate.verdict);
+      if (rejection) {
         sourceStats[post.tag].dropped++;
+        if (feed.kind !== "paper") ctx.journal?.add({
+          ...article(post), stage: "gate", outcome: "rejected", reason: rejection,
+          model: ctx.config.gateModel, gate: gate.verdict,
+        });
         continue;
       }
       sourceStats[post.tag].kept++;
+      if (feed.kind !== "paper") ctx.journal?.add({
+        ...article(post), stage: "gate", outcome: "kept", reason: `Прошла gate: ${gate.verdict.reason}`,
+        model: ctx.config.gateModel, gate: gate.verdict,
+      });
       candidates.push({
         id: canonicalCandidateId(post.link),
         title: post.title,
@@ -301,12 +362,15 @@ export async function ingest(
     } catch (err) {
       sourceStats[post.tag].invalid++;
       processingFailedTags.add(post.tag);
-      capture(ctx, `Editorial gate failed for '${post.title}' [${post.tag}]`, err);
+      capture(ctx, `Editorial gate failed for '${post.title}' [${post.tag}]`, err, {
+        ...article(post), stage: "gate", outcome: "error", model: ctx.config.gateModel,
+        code: "request_failed", reason: "Вызов модели gate завершился ошибкой. Качество статьи не оценено.",
+      });
     }
   }
 
   const state = addSourceStats(
-    addCandidates(pruneCurationState(storedState, now), candidates),
+    addCandidates(pruneForRun(storedState, ctx, now), candidates),
     sourceStats,
   );
   const successfulFeedLinks: Record<string, string[]> = {};
@@ -324,7 +388,7 @@ export async function ingest(
       if (post.date > current.maxDate) current.maxDate = post.date;
     }
   }
-  await persistIngestResults(ctx, {
+  const result: IngestPersistence = {
     state,
     cursors: cursorUpdates(
       sources,
@@ -336,13 +400,27 @@ export async function ingest(
     processedLinks,
     feedLinks: successfulFeedLinks,
     neuronDelta,
+    afterSave: [],
     stats: {
       now,
       ranTags: sources.map(([tag]) => tag).filter((tag) => !fetched.failedTags.has(tag)),
       postsByTag,
       offtopicByTag: fetched.offtopicByTag,
     },
+  };
+  for (const [tag, feed] of sources) {
+    if (feed.kind !== "paper" || fetched.failedTags.has(tag)) continue;
+    const counts = sourceStats[tag];
+    ctx.journal?.add({
+      source: tag, stage: "gate", outcome: "completed",
+      reason: `Получено: ${fetched.feedLinksByTag[tag]?.length ?? 0}; вне категорий: ${fetched.offtopicByTag[tag] ?? 0}; новых подходящих: ${fetched.availableByTag[tag] ?? 0}; проверено моделью: ${counts?.evaluated ?? 0}; отклонено: ${counts?.dropped ?? 0}; прошли gate: ${counts?.kept ?? 0}; ошибок gate: ${counts?.invalid ?? 0}.`,
+    });
+  }
+  ctx.journal?.add({
+    stage: "ingest", outcome: ctx.journal.hasErrors ? "partial" : "completed",
+    reason: `${lane === "paper" ? "Исследования" : "Блоги"}: обработано ${posts.length}, прошли gate ${candidates.length}.`,
   });
+  return result;
 }
 
 function rankPromptCandidates(candidates: Candidate[]): string {
@@ -354,7 +432,7 @@ async function summarizeCandidate(
   env: Env,
   ctx: RunContext,
   enrichBudget: EnrichBudget,
-): Promise<string> {
+): ReturnType<typeof summarizePostDetailed> {
   const feed = getFeedConfig(ctx.config.feeds, candidate.source);
   let body = candidate.body;
   if (feed && (feed.enrichAfterPass || feed.readPdf)) {
@@ -363,6 +441,10 @@ async function summarizeCandidate(
       budget: enrichBudget,
     });
     if (enriched.success) body = enriched.body;
+    else if (enriched.reason !== "budget") ctx.journal?.add({
+      ...article(candidate), stage: "enrich", outcome: "error", code: enriched.reason,
+      reason: "Не удалось получить полный текст. Для summary используется сохранённый текст кандидата.",
+    });
   }
   const result = await summarizePostDetailed(
     {
@@ -378,7 +460,7 @@ async function summarizeCandidate(
     },
   );
   const maxBullets = candidate.kind === "paper" ? 2 : 3;
-  return result.bullets.split("\n").slice(0, maxBullets).join("\n");
+  return { ...result, bullets: result.bullets.split("\n").slice(0, maxBullets).join("\n") };
 }
 
 function fitOneMessage(parts: Array<{ candidate: Candidate; text: string }>) {
@@ -397,43 +479,54 @@ function fitOneMessage(parts: Array<{ candidate: Candidate; text: string }>) {
   };
 }
 
-export async function publish(env: Env, ctx: RunContext, now: Date): Promise<void> {
-  let state = pruneCurationState(await ctx.kv.getCurationState(), now);
-  const edition = now.getUTCDay() === 5 ? "research" : "daily";
-  const editionKey = edition === "research" ? isoWeekKey(now) : utcDateKey(now);
-  if (state.editions[edition] === editionKey) return;
-
-  const shortlistSize = edition === "research"
-    ? ctx.config.researchShortlistSize
-    : ctx.config.dailyShortlistSize;
-  const maxItems = edition === "research" ? ctx.config.researchMaxItems : ctx.config.dailyMaxItems;
-  const shortlist = buildShortlist(state, edition, shortlistSize);
+export async function publish(env: Env, ctx: RunContext, now: Date, batch: PublicationBatch): Promise<void> {
+  const maxItems = ctx.config.maxItemsPerEdition;
+  const shortlist = buildShortlist(batch.state, ctx.config.shortlistSize);
   if (shortlist.length === 0) {
-    state = removePublished(state, [], now, edition);
-    await ctx.kv.putCurationState(state);
+    batch.state = removePublished(batch.state, [], now);
+    batch.afterSave.push({ stage: "publish", outcome: "empty", reason: "Выпуск пуст: нет подходящих кандидатов в пуле." });
     return;
   }
 
   let ids: string[] | null = null;
+  batch.neuronDelta += 2;
   try {
     const ranked = await rankCandidatesDetailed(shortlist, {
       ai: env.AI,
       model: ctx.config.rankModel,
       prompt: ctx.config.editorialRankPrompt,
       maxItems,
-      recentTopics: state.published.map((item) => item.topic),
+      recentTopics: batch.state.published.map((item) => item.topic),
     });
     ids = ranked.ids;
-    if (ids === null) throw new Error(`Invalid rank output: ${ranked.rawOutput.slice(0, 500)}`);
+    if (ids === null) {
+      capture(ctx, "Editorial ranking returned invalid output", {
+        rawOutput: ranked.rawOutput.slice(0, 4000), finishReason: ranked.finishReason,
+      }, {
+        stage: "rank", outcome: "error", model: ctx.config.rankModel,
+        code: ranked.issue?.code ?? "invalid_rank", reason: ranked.issue?.message ?? "Ответ rank не прошёл проверку схемы.",
+      });
+    }
   } catch (err) {
-    capture(ctx, `Editorial ranking failed [${rankPromptCandidates(shortlist)}]`, err);
-    await persistNeurons(ctx, 2);
+    capture(ctx, `Editorial ranking failed [${rankPromptCandidates(shortlist)}]`, err, {
+      stage: "rank", outcome: "error", model: ctx.config.rankModel,
+      code: "request_failed", reason: "Вызов модели ранжирования завершился ошибкой. Кандидаты не получили итоговую оценку.",
+    });
+  }
+  if (ids === null) {
+    ctx.journal?.add({ stage: "publish", outcome: "failed", reason: "Выпуск не подготовлен: ошибка ранжирования. Кандидаты остаются в пуле до истечения срока." });
     return;
   }
+  for (const candidate of shortlist) {
+    if (!ids.includes(candidate.id)) ctx.journal?.add({
+      ...article(candidate), stage: "rank", outcome: "not_selected", model: ctx.config.rankModel,
+      reason: "Не выбрана в этот выпуск. Индивидуальную причину rank не возвращает; кандидат остаётся в пуле до истечения срока.",
+      gate: candidate.verdict,
+    });
+  }
   if (ids.length === 0) {
-    state = removePublished(state, [], now, edition);
-    await ctx.kv.putCurationState(state);
-    await persistNeurons(ctx, 2);
+    batch.state = removePublished(batch.state, [], now);
+    batch.afterSave.push({ stage: "publish", outcome: "empty", reason: `Rank не выбрал ни одного из ${shortlist.length} кандидатов. Отправки не было.` });
     return;
   }
 
@@ -441,16 +534,23 @@ export async function publish(env: Env, ctx: RunContext, now: Date): Promise<voi
   const enrichBudget: EnrichBudget = { remaining: maxItems, spent: 0 };
   const parts: Array<{ candidate: Candidate; text: string }> = [];
   const summaryFailures: string[] = [];
-  let neuronDelta = 2;
   for (const id of ids) {
     const candidate = byId.get(id);
     if (!candidate) continue;
     try {
-      const bullets = await summarizeCandidate(candidate, env, ctx, enrichBudget);
-      neuronDelta += 40;
+      const summary = await summarizeCandidate(candidate, env, ctx, enrichBudget);
+      const bullets = summary.bullets;
+      batch.neuronDelta += 40;
       if (!bullets) {
         summaryFailures.push(candidate.id);
-        capture(ctx, `Summary was empty for '${candidate.title}' [${candidate.source}]`, "empty summary");
+        capture(ctx, `Summary was rejected for '${candidate.title}' [${candidate.source}]`, {
+          rawOutput: summary.rawOutput.slice(0, 4000), finishReason: summary.finishReason,
+        }, {
+          ...article(candidate), stage: "summary", outcome: "error", model: ctx.config.summaryModel,
+          code: summary.finishReason === "length" ? "truncated" : summary.rejectedReason ?? "empty",
+          reason: summary.finishReason === "length" ? "Ответ summary обрезан лимитом токенов."
+            : summary.rejectedReason === "cjk" ? "Summary отклонена: посторонние CJK-символы в русском тексте." : "Модель вернула пустую summary.",
+        });
         continue;
       }
       parts.push({
@@ -464,24 +564,45 @@ export async function publish(env: Env, ctx: RunContext, now: Date): Promise<voi
       });
     } catch (err) {
       summaryFailures.push(candidate.id);
-      capture(ctx, `Failed to summarize '${candidate.title}' [${candidate.source}]`, err);
+      capture(ctx, `Failed to summarize '${candidate.title}' [${candidate.source}]`, err, {
+        ...article(candidate), stage: "summary", outcome: "error", model: ctx.config.summaryModel,
+        code: "request_failed", reason: "Вызов модели summary завершился ошибкой. Статья не отправлена.",
+      });
     }
   }
 
   const message = fitOneMessage(parts);
-  state = recordSummaryFailures(state, summaryFailures);
+  batch.state = recordSummaryFailures(batch.state, summaryFailures);
+  for (const candidate of shortlist) {
+    if (summaryFailures.includes(candidate.id) && candidate.summaryAttempts + 1 >= 2) batch.afterSave.push({
+      ...article(candidate), stage: "pool", outcome: "expired", reason: "Удалена из пула после двух ошибок summary. Это технический сбой, а не редакционный отказ.",
+    });
+  }
+  for (const part of parts) {
+    if (!message.candidates.includes(part.candidate)) ctx.journal?.add({
+      ...article(part.candidate), stage: "send", outcome: "deferred", reason: "Выбрана rank, но не поместилась в одно сообщение Telegram. Остаётся в пуле.",
+    });
+  }
   if (!message.text) {
-    if (summaryFailures.length > 0) await ctx.kv.putCurationState(state);
-    await persistNeurons(ctx, neuronDelta);
+    ctx.journal?.add({ stage: "publish", outcome: "failed", reason: "Отправки не было: для выбранных статей не удалось подготовить сообщение." });
     return;
   }
   const bot = new Telegram({ token: ctx.config.telegramToken, chatID: ctx.config.telegramChatID });
-  await bot.sendMessage(message.text, {
-    disablePreview: message.candidates.some((candidate) => candidate.kind === "paper"),
+  try {
+    await bot.sendMessage(message.text, {
+      disablePreview: message.candidates.some((candidate) => candidate.kind === "paper"),
+    });
+  } catch (err) {
+    capture(ctx, "Telegram send failed", err, {
+      stage: "send", outcome: "error", code: "telegram_failed", reason: "Telegram не подтвердил отправку выпуска. Кандидаты остались в пуле.",
+    });
+    throw err;
+  }
+  for (const candidate of message.candidates) ctx.journal?.add({
+    ...article(candidate), stage: "send", outcome: "published", reason: "Выбрана rank и отправлена в Telegram.", gate: candidate.verdict,
   });
-  state = removePublished(state, message.candidates, now, edition);
-  await ctx.kv.putCurationState(state);
-  await persistNeurons(ctx, neuronDelta);
+  batch.state = removePublished(batch.state, message.candidates, now);
+  batch.afterSave.push({ stage: "publish", outcome: "published", reason: `Выпуск отправлен одним сообщением. Статей: ${message.candidates.length}.${summaryFailures.length ? ` Не подготовлено summary: ${summaryFailures.length}.` : ""}` });
 }
 
 export async function runScheduled(
@@ -489,8 +610,34 @@ export async function runScheduled(
   env: Env,
   ctx: RunContext,
 ): Promise<void> {
-  const now = new Date(event.scheduledTime || Date.now());
+  const now = new Date(event.scheduledTime);
   const hour = now.getUTCHours();
-  if (hour === 16) return publish(env, ctx, now);
-  return ingest(env, ctx, now, hour === 12 ? "paper" : "story");
+  const journal = new DecisionJournal(now);
+  const runCtx = { ...ctx, journal };
+  let stage: "ingest" | "publish" = "ingest";
+  try {
+    const state = await ctx.kv.getCurationState();
+    if (state.editions.slot && state.editions.slot >= now.toISOString()) return;
+    const batch = await ingest(env, runCtx, now, hour === 12 ? "paper" : "story", state);
+    stage = "publish";
+    try {
+      await publish(env, runCtx, now, batch);
+    } finally {
+      // Persist the combined state once, including newly ingested candidates after a send failure.
+      await persistIngestResults(runCtx, batch);
+    }
+  } catch (err) {
+    if (!journal.hasErrors) journal.add({ stage, outcome: "error", code: "run_failed", reason: "Запуск прерван необработанной ошибкой. Подробности в Glitchtip." });
+    const sent = journal.entries.some((entry) => entry.stage === "send" && entry.outcome === "published");
+    journal.add({ stage, outcome: sent ? "partial" : "failed", reason: sent
+      ? "Telegram подтвердил отправку, но состояние выпуска сохранить не удалось. Возможен повтор отправки."
+      : "Запуск завершился ошибкой; детали — в записях этого запуска." });
+    throw err;
+  } finally {
+    try {
+      await ctx.kv.appendJournal(journal.entries, now);
+    } catch (err) {
+      capture(ctx, "Failed to persist decision journal", err);
+    }
+  }
 }

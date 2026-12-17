@@ -36,10 +36,8 @@ export interface AppConfig {
   storyIngestMaxPosts: number;
   paperIngestMaxPosts: number;
   scoutSourcesPerRun: number;
-  dailyShortlistSize: number;
-  researchShortlistSize: number;
-  dailyMaxItems: number;
-  researchMaxItems: number;
+  shortlistSize: number;
+  maxItemsPerEdition: number;
 }
 
 const FEEDS_PRODUCTION: Record<string, FeedEntry> = {
@@ -118,10 +116,8 @@ export default function config(env: Env): AppConfig {
     storyIngestMaxPosts: 10,
     paperIngestMaxPosts: 10,
     scoutSourcesPerRun: 3,
-    dailyShortlistSize: 12,
-    researchShortlistSize: 30,
-    dailyMaxItems: 1,
-    researchMaxItems: 3,
+    shortlistSize: 12,
+    maxItemsPerEdition: 2,
   };
 
   const environments: Record<string, AppConfig> = {

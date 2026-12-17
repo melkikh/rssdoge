@@ -3,7 +3,7 @@ import { Router, error, json, type IRequest } from "itty-router";
 import type { Toucan } from "toucan-js";
 import config, { type AppConfig, type Env } from "./config";
 import { editorialGateDetailed } from "./ai";
-import { passesQualityFloor } from "./curation";
+import { buildShortlist, passesQualityFloor, pruneCurationState } from "./curation";
 import { fetchFeed } from "./feed";
 import {
   enrichPostBody,
@@ -13,8 +13,10 @@ import {
 } from "./enrich";
 import { KV } from "./kv";
 import { runScheduled } from "./run";
-import { buildTagStatuses, renderStatusHtml } from "./status";
+import { buildTagStatuses, publicCandidate, renderStatusHtml } from "./status";
 import { initSentry, sortDate } from "./utils";
+import { publicDecision, resolveReview, REVIEW_SECTIONS } from "./review";
+import { JOURNAL_DAYS, JOURNAL_LIMIT } from "./journal";
 
 type Ctx = ExecutionContext & {
   config: AppConfig;
@@ -38,36 +40,97 @@ async function versionHandler(_request: IRequest, env: Env) {
 }
 
 async function indexHandler(request: IRequest, env: Env, ctx: Ctx) {
-  const [stats, ages, seen, neuronsToday, curation] = await Promise.all([
+  const now = new Date();
+  let journalUnavailable = false;
+  const [stats, ages, seen, neuronsToday, storedCuration, journal] = await Promise.all([
     ctx.kv.getStats(),
     ctx.kv.getAll(),
     ctx.kv.getSeen(),
     ctx.kv.getNeuronEstimate(),
     ctx.kv.getCurationState(),
+    ctx.kv.getJournal(now).catch((err) => {
+      journalUnavailable = true;
+      ctx.sentry.captureException(new Error("Failed to read decision journal", { cause: err }));
+      return [];
+    }),
   ]);
+  const curation = pruneCurationState(storedCuration, now);
   const tags = buildTagStatuses(ctx.config, stats, ages, seen);
   const pools = {
     stories: curation.candidates.filter((candidate) => candidate.kind !== "paper").length,
     papers: curation.candidates.filter((candidate) => candidate.kind === "paper").length,
+    last_slot: curation.editions.slot ?? null,
     last_daily: curation.editions.daily ?? null,
     last_research: curation.editions.research ?? null,
     source_stats: curation.sourceStats,
   };
 
   const url = new URL(request.url);
+  const activity = {
+    journal,
+    candidates: curation.candidates.map(publicCandidate),
+    unavailable: journalUnavailable,
+    view: url.searchParams.get("view") ?? "decisions",
+    source: url.searchParams.get("source") ?? "",
+  };
   if (url.searchParams.get("format") === "json") {
     return json({
+      captured_at: now.toISOString(),
       last_run_at: stats?.lastRunAt ?? null,
       today: stats?.today ?? null,
       neurons_today: neuronsToday,
       neuron_daily_limit: ctx.config.neuronDailyLimit,
       curation: pools,
       tags,
+      decisions: journal.map(publicDecision),
+      journal_available: !journalUnavailable,
+      candidates: activity.candidates,
+      review_sections: REVIEW_SECTIONS,
     });
   }
-  return new Response(renderStatusHtml(env, ctx.config, stats, tags, neuronsToday, pools), {
+  return new Response(renderStatusHtml(env, ctx.config, stats, tags, neuronsToday, pools, activity, now), {
     headers: { "content-type": "text/html; charset=utf-8" },
   });
+}
+
+async function reviewHandler(request: IRequest, env: Env, ctx: Ctx) {
+  const ref = (request.params?.ref ?? "").toUpperCase();
+  const headers = { "cache-control": "no-store" };
+  if (!/^(?:[AE]-[0-9A-Z]{7}|S[1-6])$/.test(ref)) return json({ error: "invalid_ref" }, { status: 400, headers });
+  const now = new Date();
+  let journalAvailable = true;
+  const [stored, journal, stats, neurons] = await Promise.all([
+    ctx.kv.getCurationState(),
+    ctx.kv.getJournal(now).catch(() => { journalAvailable = false; return []; }),
+    ctx.kv.getStats(),
+    ctx.kv.getNeuronEstimate(),
+  ]);
+  const state = pruneCurationState(stored, now);
+  const result = resolveReview(ref, state, journal);
+  if (result.status !== 200) return json({
+    ref, ...result.data, journal_available: journalAvailable,
+  }, { status: result.status === 404 && !journalAvailable ? 503 : result.status, headers });
+  return json({
+    ref, captured_at: now.toISOString(),
+    build: { release: env.RELEASE ?? null, built_at: env.BUILD_TIME ?? null },
+    journal_available: journalAvailable,
+    retention: { journal_days: JOURNAL_DAYS, journal_limit: JOURNAL_LIMIT },
+    ...result.data,
+    state: {
+      editions: state.editions, source_stats: state.sourceStats, stats, neurons_today: neurons,
+      pending: {
+        stories: state.candidates.filter((candidate) => candidate.kind !== "paper").length,
+        papers: state.candidates.filter((candidate) => candidate.kind === "paper").length,
+      },
+      candidates: ref === "S3" ? state.candidates.map(publicCandidate) : undefined,
+      current_shortlist: buildShortlist(state, ctx.config.shortlistSize).map(publicCandidate),
+    },
+    editorial: {
+      models: { gate: ctx.config.gateModel, rank: ctx.config.rankModel, summary: ctx.config.summaryModel },
+      prompts: { gate: ctx.config.editorialGatePrompt, rank: ctx.config.editorialRankPrompt, summary: ctx.config.editorialSummaryPrompt },
+      limits: { max_items: ctx.config.maxItemsPerEdition, shortlist: ctx.config.shortlistSize, gate_body_chars: ctx.config.gateMaxBodyChars },
+    },
+  }, { headers });
 }
 
 function bodyPreview(body: string) {
@@ -172,6 +235,7 @@ const router = Router({ base: "/" });
 router
   .get("/version", versionHandler)
   .get("/", indexHandler)
+  .get("/debug/review/:ref", authMiddleware, reviewHandler)
   .post("/debug/tag/:tag", authMiddleware, debugTagHandler)
   .all("*", () => error(404));
 

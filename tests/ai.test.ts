@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   editorialGateDetailed,
   mixedScriptTokens,
@@ -46,21 +46,50 @@ describe("mixedScriptTokens", () => {
 });
 
 describe("editorial AI boundaries", () => {
+  const verdict = {
+    decision: "keep", interest: 5, novelty: 4, practical: 4, evidence: 4,
+    topic: "browser isolation", reason: 'new "containment" technique',
+  };
   const mockAI = (content: string) => ({
-    run: async () => ({ choices: [{ message: { content } }] }),
+    run: vi.fn(async (_model: string, _input: any) => ({ choices: [{ message: { content } }] })),
   });
 
-  it("parses a strict gate verdict", async () => {
-    const raw = JSON.stringify({
-      decision: "keep", interest: 5, novelty: 4, practical: 4, evidence: 4,
-      topic: "browser isolation", reason: "new containment technique",
-    });
+  it("requests a constrained gate verdict and preserves quoted text", async () => {
+    const raw = JSON.stringify(verdict);
+    const ai = mockAI(raw);
     const result = await editorialGateDetailed(
       { title: "Test", body: "x".repeat(200), source: "test", kind: "story" },
-      { ai: mockAI(raw) as any, model: "m", prompt: "p", maxBodyChars: 1000 },
+      { ai: ai as any, model: "m", prompt: "p", maxBodyChars: 1000 },
     );
-    expect(result.verdict?.decision).toBe("keep");
-    expect(result.verdict?.novelty).toBe(4);
+    expect(result.verdict).toEqual(verdict);
+    const format = ai.run.mock.calls[0][1].response_format;
+    expect(format.type).toBe("json_schema");
+    expect(format.json_schema.strict).toBe(true);
+    const schema = format.json_schema.schema;
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.required.toSorted()).toEqual(Object.keys(verdict).sort());
+    expect(schema.properties.decision.enum).toEqual(["keep", "drop"]);
+    for (const key of ["interest", "novelty", "practical", "evidence"]) {
+      expect(schema.properties[key]).toEqual({ type: "integer", minimum: 1, maximum: 5 });
+    }
+  });
+
+  it.each([
+    ["", undefined, "empty"],
+    ['{"decision":', "length", "truncated"],
+    ['{"decision":', "stop", "json_syntax"],
+    ['{"decision":"keep","interest":"5"}', "stop", "schema_interest"],
+    [JSON.stringify({ ...verdict, decision: "drop", evidence: 0 }), "stop", "schema_evidence"],
+    [JSON.stringify(verdict).replaceAll('\\"', '"'), "stop", "json_syntax"],
+    [`${JSON.stringify(verdict)}\n${JSON.stringify(verdict)}`, "stop", "ambiguous"],
+    [{ value: "not a string" }, "stop", "response_shape"],
+  ])("reports the cause of an invalid gate response: %s", async (content, finish_reason, code) => {
+    const result = await editorialGateDetailed(
+      { title: "Test", body: "body", source: "test", kind: "story" },
+      { ai: { run: async () => ({ choices: [{ message: { content }, finish_reason }] }) } as any, model: "gate", prompt: "p", maxBodyChars: 1000 },
+    );
+    expect(result.verdict).toBeNull();
+    expect(result.issue?.code).toBe(code);
   });
 
   it("maps short ranking aliases and fails closed on an invalid id", async () => {
@@ -71,20 +100,47 @@ describe("editorial AI boundaries", () => {
       verdict: { decision: "keep", interest: 5, novelty: 4, practical: 4, evidence: 4, topic: "x", reason: "y" },
       summaryAttempts: 0,
     };
-    const valid = await rankCandidatesDetailed([candidate], {
-      ai: mockAI('{"ids":["c1"]}') as any,
+    const ai = mockAI('{"ids":["c1"]}');
+    const valid = await rankCandidatesDetailed([candidate, { ...candidate, id: "other" }], {
+      ai: ai as any,
       model: "m",
       prompt: "p",
       maxItems: 1,
     });
     expect(valid.ids).toEqual(["known"]);
-
-    const invalid = await rankCandidatesDetailed([candidate], {
-      ai: mockAI('{"ids":["unknown"]}') as any,
-      model: "m",
-      prompt: "p",
-      maxItems: 1,
+    const format = ai.run.mock.calls[0][1].response_format;
+    expect(format.type).toBe("json_schema");
+    expect(format.json_schema.strict).toBe(true);
+    expect(format.json_schema.schema.properties.ids).toEqual({
+      type: "array", items: { type: "string", enum: ["c1", "c2"] }, maxItems: 1,
     });
-    expect(invalid.ids).toBeNull();
+
+    for (const [raw, code] of [
+      ['{"ids":["unknown"]}', "unknown_id"],
+      ['{"ids":["c1","c1"]}', "duplicate_id"],
+    ]) {
+      const invalid = await rankCandidatesDetailed([candidate], {
+        ai: mockAI(raw) as any, model: "m", prompt: "p", maxItems: 2,
+      });
+      expect(invalid.ids).toBeNull();
+      expect(invalid.issue?.code).toBe(code);
+    }
+  });
+
+  it("skips ranking an empty shortlist instead of sending an empty enum schema", async () => {
+    const ai = mockAI('{"ids":[]}');
+    const result = await rankCandidatesDetailed([], { ai: ai as any, model: "m", prompt: "p", maxItems: 2 });
+    expect(result.ids).toEqual([]);
+    expect(ai.run).not.toHaveBeenCalled();
+  });
+
+  it("propagates JSON mode errors without retrying unconstrained generation", async () => {
+    const error = new Error("JSON Mode couldn't be met");
+    const ai = { run: vi.fn().mockRejectedValue(error) };
+    await expect(editorialGateDetailed(
+      { title: "Test", body: "body", source: "test", kind: "story" },
+      { ai: ai as any, model: "gate", prompt: "p", maxBodyChars: 1000 },
+    )).rejects.toBe(error);
+    expect(ai.run).toHaveBeenCalledTimes(1);
   });
 });

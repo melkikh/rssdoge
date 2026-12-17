@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { KV } from "../src/kv";
+import { DecisionJournal } from "../src/journal";
 
 function mockKvStore() {
   const data = new Map<string, string>();
@@ -39,6 +40,21 @@ describe("KV curation state", () => {
     initial.editions.daily = "2026-09-27";
     await kv.putCurationState(initial);
     expect((await kv.getCurationState()).editions.daily).toBe("2026-09-27");
+  });
+});
+
+describe("KV decision journal", () => {
+  it("expires stored history and filters old records without requiring another cron run", async () => {
+    const store = mockKvStore();
+    const kv = new KV({ kv: store as any });
+    const now = new Date("2026-10-02T08:00:00Z");
+    const journal = new DecisionJournal(now);
+    journal.add({ stage: "publish", outcome: "empty", reason: "No candidates" });
+    await kv.appendJournal(journal.entries, now);
+    expect(store.put).toHaveBeenCalledWith("decisions", expect.any(String), { expirationTtl: 14 * 86400 });
+    expect(await kv.getJournal(now)).toHaveLength(1);
+    expect(await kv.getJournal(new Date("2026-10-17T08:00:00Z"))).toEqual([]);
+    expect(await kv.getCurationState()).toEqual({ version: 1, candidates: [], published: [], sourceStats: {}, editions: {} });
   });
 });
 

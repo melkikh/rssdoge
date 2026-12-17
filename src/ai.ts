@@ -1,5 +1,5 @@
-import type { Candidate, CandidateKind, EditorialVerdict } from "./curation";
-import { parseEditorialVerdict, parseRankedIds } from "./curation";
+import type { Candidate, CandidateKind, EditorialVerdict, OutputIssue } from "./curation";
+import { inspectEditorialVerdict, inspectRankedIds } from "./curation";
 
 export type SummaryResult = {
   bullets: string;
@@ -8,8 +8,42 @@ export type SummaryResult = {
   mixedScript?: string[];
 };
 
+const GATE_SCORE_SCHEMA = { type: "integer", minimum: 1, maximum: 5 };
+const GATE_RESPONSE_FORMAT = {
+  type: "json_schema",
+  json_schema: {
+    name: "editorial_verdict",
+    strict: true,
+    schema: {
+      type: "object",
+      properties: {
+        decision: { type: "string", enum: ["keep", "drop"] },
+        interest: GATE_SCORE_SCHEMA,
+        novelty: GATE_SCORE_SCHEMA,
+        practical: GATE_SCORE_SCHEMA,
+        evidence: GATE_SCORE_SCHEMA,
+        topic: { type: "string", minLength: 1 },
+        reason: { type: "string", minLength: 1 },
+      },
+      required: ["decision", "interest", "novelty", "practical", "evidence", "topic", "reason"],
+      additionalProperties: false,
+    },
+  },
+} satisfies ResponseFormatJSONSchema;
+
 function extractContent(result: any): string {
-  return (result?.choices?.[0]?.message?.content ?? result?.response ?? "").trim();
+  const content = result?.choices?.[0]?.message?.content ?? result?.response;
+  return typeof content === "string" ? content.trim() : "";
+}
+
+function completionIssue(result: any): OutputIssue | undefined {
+  if (result?.choices?.[0]?.finish_reason === "length") {
+    return { code: "truncated", message: "Ответ модели обрезан лимитом токенов (finish_reason=length)." };
+  }
+  const content = result?.choices?.[0]?.message?.content ?? result?.response;
+  if (content != null && typeof content !== "string") {
+    return { code: "response_shape", message: "API модели вернул content в неожиданном формате: ожидалась строка." };
+  }
 }
 
 function clippedBody(body: string, max: number): string {
@@ -21,7 +55,7 @@ function clippedBody(body: string, max: number): string {
 export async function editorialGateDetailed(
   post: { title: string | undefined; body: string; source: string; kind: CandidateKind },
   opts: { ai: Ai; model: string; prompt: string; maxBodyChars: number },
-): Promise<{ verdict: EditorialVerdict | null; rawOutput: string }> {
+): Promise<{ verdict: EditorialVerdict | null; rawOutput: string; issue?: OutputIssue; finishReason?: string }> {
   const text = [
     `Kind: ${post.kind}`,
     `Source: ${post.source}`,
@@ -34,17 +68,21 @@ export async function editorialGateDetailed(
       { role: "system", content: opts.prompt },
       { role: "user", content: text },
     ],
+    response_format: GATE_RESPONSE_FORMAT,
     max_completion_tokens: 300,
     chat_template_kwargs: { enable_thinking: false },
   });
   const rawOutput = extractContent(result);
-  return { verdict: parseEditorialVerdict(rawOutput), rawOutput };
+  const parsed = inspectEditorialVerdict(rawOutput);
+  const issue = completionIssue(result) ?? parsed.issue;
+  return { verdict: issue ? null : parsed.value, rawOutput, issue, finishReason: result?.choices?.[0]?.finish_reason };
 }
 
 export async function rankCandidatesDetailed(
   candidates: Candidate[],
   opts: { ai: Ai; model: string; prompt: string; maxItems: number; recentTopics?: string[] },
-): Promise<{ ids: string[] | null; rawOutput: string }> {
+): Promise<{ ids: string[] | null; rawOutput: string; issue?: OutputIssue; finishReason?: string }> {
+  if (candidates.length === 0) return { ids: [], rawOutput: '{"ids":[]}' };
   const aliases = new Map(candidates.map((candidate, index) => [`c${index + 1}`, candidate.id]));
   const compact = candidates.map((candidate, index) => ({
     id: `c${index + 1}`,
@@ -71,13 +109,35 @@ export async function rankCandidatesDetailed(
       { role: "system", content: opts.prompt },
       { role: "user", content: text },
     ],
+    response_format: {
+      type: "json_schema",
+      json_schema: {
+        name: "editorial_ranking",
+        strict: true,
+        schema: {
+          type: "object",
+          properties: {
+            ids: {
+              type: "array",
+              items: { type: "string", enum: [...aliases.keys()] },
+              maxItems: opts.maxItems,
+              // Nemotron rejects uniqueItems; inspectRankedIds enforces uniqueness locally.
+            },
+          },
+          required: ["ids"],
+          additionalProperties: false,
+        },
+      },
+    } satisfies ResponseFormatJSONSchema,
     max_completion_tokens: 400,
     chat_template_kwargs: { enable_thinking: false },
   });
   const rawOutput = extractContent(result);
-  const rankedAliases = parseRankedIds(rawOutput, new Set(aliases.keys()), opts.maxItems);
+  const parsed = inspectRankedIds(rawOutput, new Set(aliases.keys()), opts.maxItems);
+  const issue = completionIssue(result) ?? parsed.issue;
+  const rankedAliases = issue ? null : parsed.value;
   const ids = rankedAliases?.map((alias) => aliases.get(alias)!) ?? rankedAliases;
-  return { ids, rawOutput };
+  return { ids, rawOutput, issue, finishReason: result?.choices?.[0]?.finish_reason };
 }
 
 function hasTooManyCJK(text: string, threshold = 2): boolean {
