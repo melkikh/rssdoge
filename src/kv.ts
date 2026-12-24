@@ -1,6 +1,7 @@
 import type { CurationState } from "./curation";
 import { emptyCurationState } from "./curation";
 import { JOURNAL_DAYS, mergeJournal, recentJournal, type JournalEntry } from "./journal";
+import { emptyLinkMemory, type LinkMemory } from "./links";
 import { emptyErrorState, type ErrorState } from "./alerts";
 import { FEEDBACK_PREFIX, FEEDBACK_TTL_SECONDS, feedbackKey, type FeedbackRecord } from "./feedback";
 
@@ -8,7 +9,6 @@ export interface FeedStat {
   lastRunAt: string;
   lastPostAt?: string;
   lastPostCount?: number;
-  lastOfftopicCount?: number; // posts dropped by categoryPriorityFilter last run (gated feeds only)
 }
 
 export interface Stats {
@@ -24,39 +24,13 @@ export class KV {
     this.kv = props.kv;
   }
 
-  async getAll(): Promise<Record<string, string>> {
-    const age = await this.kv.get("age", { type: "json" });
-    return (age as Record<string, string> | null) ?? {};
+  async getLinks(): Promise<LinkMemory> {
+    const links = (await this.kv.get("links", { type: "json" })) as LinkMemory | null;
+    return links?.version === 1 && links.seen && links.retry ? links : emptyLinkMemory();
   }
 
-  async updateValues(updates: Record<string, Date>): Promise<void> {
-    const age = await this.getAll();
-    for (const [tag, date] of Object.entries(updates)) {
-      age[tag] = date.toISOString();
-    }
-    await this.kv.put("age", JSON.stringify(age));
-  }
-
-  async getSeen(): Promise<Record<string, string[]>> {
-    const seen = await this.kv.get("seen", { type: "json" });
-    return (seen as Record<string, string[]> | null) ?? {};
-  }
-
-  /** Whitepaper link-dedup: seen[tag] = uniq((seen ∪ sent) ∩ feedLinks). See CLAUDE.md. */
-  async updateSeen(
-    sent: Record<string, string[]>,
-    feedLinks: Record<string, string[]>,
-  ): Promise<void> {
-    const seen = await this.getSeen();
-    const tags = new Set([...Object.keys(sent), ...Object.keys(feedLinks)]);
-    for (const tag of tags) {
-      const inFeed = feedLinks[tag];
-      if (!inFeed || inFeed.length === 0) continue; // empty = transient fetch; don't forget
-      const feedSet = new Set(inFeed);
-      const merged = [...(seen[tag] ?? []), ...(sent[tag] ?? [])];
-      seen[tag] = [...new Set(merged.filter((link) => feedSet.has(link)))];
-    }
-    await this.kv.put("seen", JSON.stringify(seen));
+  async putLinks(links: LinkMemory): Promise<void> {
+    await this.kv.put("links", JSON.stringify(links));
   }
 
   /** UTC date key for daily neuron estimate counter. */
@@ -75,7 +49,7 @@ export class KV {
     if (delta <= 0) return this.getNeuronEstimate();
     const key = KV.neuronsKey();
     const current = await this.getNeuronEstimate();
-    const next = current + delta;
+    const next = Math.round(current + delta);
     await this.kv.put(key, String(next));
     return next;
   }
@@ -154,7 +128,6 @@ export class KV {
     now: Date;
     ranTags: string[];
     postsByTag: Record<string, { count: number; maxDate: Date }>;
-    offtopicByTag?: Record<string, number>;
   }): Promise<void> {
     const nowISO = update.now.toISOString();
     const todayUTC = update.now.toISOString().slice(0, 10);
@@ -181,12 +154,6 @@ export class KV {
       feed.lastPostCount = count;
       stats.feeds[tag] = feed;
     }
-    for (const [tag, count] of Object.entries(update.offtopicByTag ?? {})) {
-      const feed = stats.feeds[tag] ?? { lastRunAt: nowISO };
-      feed.lastOfftopicCount = count;
-      stats.feeds[tag] = feed;
-    }
-
     await this.kv.put("stats", JSON.stringify(stats));
   }
 }

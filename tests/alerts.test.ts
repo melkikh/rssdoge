@@ -6,6 +6,7 @@ import {
   flushErrors,
   groupKey,
   markDelivered,
+  RESOLVE_AFTER_INGEST_RUNS,
   RESOLVE_AFTER_RUNS,
   type ErrorState,
 } from "../src/alerts";
@@ -61,6 +62,14 @@ describe("error groups", () => {
     const { state, notifications } = applyErrors(emptyErrorState(), errors, at(0), { scheduled: true });
     expect(notifications.filter((notification) => notification.kind === "open")).toHaveLength(1);
     expect(state.groups["gate/request_failed"]).toMatchObject({ count: 2, repeats: 1, level: "warning" });
+  });
+
+  it("does not count hourly ingest runs as recovery of a publishing stage", () => {
+    const opened = applyErrors(emptyErrorState(), tracked({ stage: "rank", code: "request_failed" }, { stage: "fetch", code: "fetch_failed", source: "x" }), at(0), { scheduled: true, publishing: true });
+    let state = deliverAll(opened.state, opened.notifications);
+    for (let hour = 1; hour <= RESOLVE_AFTER_INGEST_RUNS; hour++) state = applyErrors(state, [], at(hour), { scheduled: true, publishing: false }).state;
+    expect(state.groups["rank/request_failed"]).toMatchObject({ status: "open", quietRuns: 0 });
+    expect(state.groups["fetch/fetch_failed/x"].status).toBe("resolved");
   });
 
   it("resolves after quiet scheduled runs and reopens on a new occurrence", () => {

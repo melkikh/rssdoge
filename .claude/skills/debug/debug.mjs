@@ -9,7 +9,7 @@ function die(msg) {
 }
 
 function parseArgs(argv) {
-  const flags = { json: false, since: null, limit: null, model: null, classifierModel: null };
+  const flags = { json: false, since: null, limit: null, model: null };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -17,32 +17,24 @@ function parseArgs(argv) {
     else if (a === "--since") flags.since = argv[++i];
     else if (a === "--limit") flags.limit = argv[++i];
     else if (a === "--model") flags.model = argv[++i];
-    else if (a === "--classifier-model") flags.classifierModel = argv[++i];
     else positional.push(a);
   }
   return { flags, positional };
 }
 
 function printHuman(data) {
-  console.log(
-    `tag=${data.tag}  since=${data.since} (${data.since_source})  posts=${data.posts.length}  neurons~${data.neurons_estimate}`,
-  );
-  if (data.models) {
-    console.log(`models: classify=${data.models.classifier}  summary=${data.models.summary}`);
-  }
-  console.log();
-
+  console.log(`tag=${data.tag}  since=${data.since}  recent=${data.recent}  shown=${data.posts.length}  model=${data.model}\n`);
   data.posts.forEach((p, i) => {
+    const page = p.page === null ? "not needed" : p.page.ok ? "read" : `failed: ${p.page.reason}${p.page.permanent ? " (permanent)" : ""}`;
     console.log(`[${i + 1}] ${p.title}`);
-    console.log(`    step=${p.pipeline.step}  body=${p.body.length}  classifier=${p.classifier.classification}`);
-    if (p.feed_raw) {
-      console.log(`    feed_raw: ${p.feed_raw.content_type} field=${p.feed_raw.source_field} keys=${p.feed_raw.keys.join(",") || "-"}`);
-    }
-    if (p.summary.bullets) {
-      const preview = p.summary.bullets.split("\n")[0].slice(0, 100);
-      console.log(`    bullets: ${preview}${p.summary.bullets.length > 100 ? "…" : ""}`);
-    } else if (p.pipeline.bare_header_reason) {
-      console.log(`    bare_header: ${p.pipeline.bare_header_reason}`);
+    console.log(`    ${p.date ?? "no date"}  kind=${p.kind}  ${p.link}`);
+    console.log(`    rss=${p.rss_chars} chars  page: ${page}  would_pool=${p.would_pool}`);
+    const v = p.gate?.verdict;
+    if (v) {
+      console.log(`    gate: ${v.decision}  interest=${v.interest} novelty=${v.novelty} practical=${v.practical} evidence=${v.evidence}  topic=${v.topic}`);
+      console.log(`    reason: ${v.reason}`);
+    } else {
+      console.log(`    gate: ${p.gate ? p.gate.error ?? p.gate.issue?.message ?? "no verdict" : "not called, too little text"}`);
     }
     console.log();
   });
@@ -54,7 +46,7 @@ async function main() {
 
   if (cmd !== "tag" || !tag) {
     die(
-      "usage: node debug.mjs tag <feed_tag> [--since ISO] [--limit N] [--model ID] [--classifier-model ID] [--json]\n" +
+      "usage: node debug.mjs tag <feed_tag> [--since ISO] [--limit N] [--model ID] [--json]\n" +
         "  env: TELEGRAM_TOKEN (required), RSSDOGE_BASE_URL (optional)",
     );
   }
@@ -71,7 +63,6 @@ async function main() {
   if (flags.since) params.set("since", flags.since);
   if (flags.limit) params.set("limit", flags.limit);
   if (flags.model) params.set("model", flags.model);
-  if (flags.classifierModel) params.set("classifierModel", flags.classifierModel);
 
   const qs = params.toString();
   const url = `${BASE.replace(/\/$/, "")}/debug/tag/${encodeURIComponent(tag)}${qs ? `?${qs}` : ""}`;

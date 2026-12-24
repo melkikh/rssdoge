@@ -58,38 +58,13 @@ describe("KV decision journal", () => {
   });
 });
 
-describe("KV seen-links dedup", () => {
-  it("starts empty", async () => {
+describe("KV link memory", () => {
+  it("starts empty and round-trips", async () => {
     const kv = new KV({ kv: mockKvStore() as any });
-    expect(await kv.getSeen()).toEqual({});
-  });
-
-  it("stores sent links present in the feed", async () => {
-    const kv = new KV({ kv: mockKvStore() as any });
-    await kv.updateSeen({ arxiv: ["a", "b"] }, { arxiv: ["a", "b", "c"] });
-    expect(await kv.getSeen()).toEqual({ arxiv: ["a", "b"] });
-  });
-
-  it("merges with existing and dedups", async () => {
-    const kv = new KV({ kv: mockKvStore() as any });
-    await kv.updateSeen({ arxiv: ["a"] }, { arxiv: ["a", "b"] });
-    await kv.updateSeen({ arxiv: ["a", "b"] }, { arxiv: ["a", "b"] });
-    expect((await kv.getSeen()).arxiv.sort()).toEqual(["a", "b"]);
-  });
-
-  it("drops links no longer in the feed (retention = ∩ feed)", async () => {
-    const kv = new KV({ kv: mockKvStore() as any });
-    await kv.updateSeen({ arxiv: ["a", "b"] }, { arxiv: ["a", "b"] });
-    // Next run: 'a' scrolled out of the feed, only 'b' + new 'c' remain.
-    await kv.updateSeen({ arxiv: ["c"] }, { arxiv: ["b", "c"] });
-    expect((await kv.getSeen()).arxiv.sort()).toEqual(["b", "c"]);
-  });
-
-  it("skips a tag whose feed came back empty (transient fetch)", async () => {
-    const kv = new KV({ kv: mockKvStore() as any });
-    await kv.updateSeen({ arxiv: ["a", "b"] }, { arxiv: ["a", "b"] });
-    await kv.updateSeen({}, { arxiv: [] });
-    expect((await kv.getSeen()).arxiv.sort()).toEqual(["a", "b"]);
+    expect(await kv.getLinks()).toEqual({ version: 1, seen: {}, retry: {} });
+    const links = { version: 1 as const, seen: { abc: 20811 }, retry: { def: { attempts: 1, day: 20811 } } };
+    await kv.putLinks(links);
+    expect(await kv.getLinks()).toEqual(links);
   });
 });
 
@@ -127,20 +102,6 @@ describe("KV stats", () => {
     await kv.updateStats({ now: new Date("2026-07-14T01:00:00Z"), ranTags: [], postsByTag: {} });
     const stats = await kv.getStats();
     expect(stats?.today).toEqual({ date: "2026-07-14", runs: 1 });
-  });
-
-  it("records lastOfftopicCount for gated feeds", async () => {
-    const kv = new KV({ kv: mockKvStore() as any });
-    const now = new Date("2026-07-13T12:00:00Z");
-    await kv.updateStats({
-      now,
-      ranTags: ["arxiv_cscr"],
-      postsByTag: { arxiv_cscr: { count: 4, maxDate: now } },
-      offtopicByTag: { arxiv_cscr: 7 },
-    });
-    const stats = await kv.getStats();
-    expect(stats?.feeds.arxiv_cscr.lastOfftopicCount).toBe(7);
-    expect(stats?.feeds.arxiv_cscr.lastPostCount).toBe(4);
   });
 
   it("sets lastPostAt only for tags with posts", async () => {

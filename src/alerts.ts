@@ -5,8 +5,9 @@
 // heartbeat Worker (`/event/rssdoge/<token>`) to the infra Telegram group:
 // level "alert" to infra/alerts, "warning" to infra/events. Repeats are only
 // counted; a daily digest in infra/events lists them. A group that stays quiet
-// for RESOLVE_AFTER_RUNS scheduled runs is resolved, with a message to the same
-// topic as its first alert. Groups live in KV under `errors` and are readable
+// for RESOLVE_AFTER_RUNS publishing runs (rank, summary, send) or
+// RESOLVE_AFTER_INGEST_RUNS hourly runs (other stages) is resolved, with a
+// message to the same topic as its first alert. Groups live in KV under `errors` and are readable
 // through the authenticated GET /debug/errors.
 
 export type AlertLevel = "alert" | "warning";
@@ -48,7 +49,9 @@ export type ErrorState = {
 
 export type Notification = { level: AlertLevel; text: string; keys: string[]; kind: "open" | "resolved" | "digest" };
 
+/** Publishing runs for publishing stages, hourly runs for the others. */
 export const RESOLVE_AFTER_RUNS = 3;
+export const RESOLVE_AFTER_INGEST_RUNS = 24;
 export const RESOLVED_RETENTION_DAYS = 30;
 export const MESSAGE_MAX = 300;
 export const DETAIL_MAX = 4000;
@@ -56,6 +59,9 @@ export const DETAIL_MAX = 4000;
 // Stages whose failure stops or damages an edition. Per-item and per-feed
 // failures (fetch, enrich, gate, summary) are warnings.
 const ALERT_STAGES = new Set(["rank", "send", "storage", "run", "publish"]);
+
+// Reached only in the three publishing runs; the hourly ingest runs say nothing about their recovery.
+const PUBLISH_STAGES = new Set(["rank", "summary", "send", "publish", "feedback"]);
 
 export function emptyErrorState(): ErrorState {
   return { groups: {} };
@@ -129,7 +135,7 @@ export function applyErrors(
   previous: ErrorState,
   captured: CapturedError[],
   now: Date,
-  opts: { scheduled: boolean },
+  opts: { scheduled: boolean; publishing?: boolean },
 ): { state: ErrorState; notifications: Notification[] } {
   const at = now.toISOString();
   const groups: Record<string, ErrorGroup> = {};
@@ -167,8 +173,10 @@ export function applyErrors(
   if (opts.scheduled) {
     for (const group of Object.values(groups)) {
       if (group.status !== "open" || seen.has(group.key)) continue;
+      const publishStage = PUBLISH_STAGES.has(group.stage);
+      if (publishStage && opts.publishing === false) continue;
       group.quietRuns += 1;
-      if (group.quietRuns >= RESOLVE_AFTER_RUNS) {
+      if (group.quietRuns >= (publishStage ? RESOLVE_AFTER_RUNS : RESOLVE_AFTER_INGEST_RUNS)) {
         // An unsent open notice is dropped together with the group's recovery:
         // nobody needs "opened" and "resolved" for an error they never saw.
         const wasNotified = group.notified;
@@ -261,7 +269,7 @@ export async function flushErrors(
   store: ErrorStore,
   env: HeartbeatEnv,
   now: Date,
-  opts: { scheduled: boolean },
+  opts: { scheduled: boolean; publishing?: boolean },
 ): Promise<void> {
   if (!opts.scheduled && tracker.captured.length === 0) return;
   try {

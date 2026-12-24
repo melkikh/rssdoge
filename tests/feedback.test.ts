@@ -16,8 +16,8 @@ import { runScheduled } from "../src/run";
 
 const verdict = { decision: "keep", interest: 5, novelty: 5, practical: 4, evidence: 4, topic: "sandbox", reason: "new technique" } as const;
 const candidate = {
-  id: "https://example.com/good", title: "Good story", link: "https://example.com/good", source: "test", kind: "story" as const, tier: "core" as const,
-  publishedAt: "2026-12-17T08:00:00Z", discoveredAt: "2026-12-17T08:00:00Z", body: "x".repeat(300), verdict, summaryAttempts: 0,
+  id: "https://example.com/good", title: "Good story", link: "https://example.com/good", source: "test", kind: "story" as const,
+  publishedAt: "2026-12-17T08:00:00Z", discoveredAt: "2026-12-17T08:00:00Z", body: "x".repeat(600), verdict, summaryAttempts: 0,
 };
 
 function memoryKv() {

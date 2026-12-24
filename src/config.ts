@@ -1,4 +1,4 @@
-import type { FeedEntry } from "./enrich";
+import type { FeedEntry } from "./feed";
 import {
   EDITORIAL_GATE_PROMPT,
   EDITORIAL_RANK_PROMPT,
@@ -24,75 +24,63 @@ export interface AppConfig {
   gateModel: string;
   rankModel: string;
   summaryModel: string;
-  minBodyChars: number;
+  /** RSS text of this length is evaluated as is; a shorter one means the page has to be read. */
+  fullTextChars: number;
+  /** Less text than this is not an article: never evaluated, never published. */
+  minReadableChars: number;
   maxBodyTotal: number;
   tailSize: number;
   feedTimeoutMs: number;
   maxLookbackDays: number;
   feeds: Record<string, FeedEntry>;
   neuronDailyLimit: number;
+  /** Evaluation stops here, so that ranking and summaries always have a reserve. */
+  neuronIngestLimit: number;
   editorialGatePrompt: string;
   editorialRankPrompt: string;
   editorialSummaryPrompt: string;
   gateMaxBodyChars: number;
-  storyIngestMaxPosts: number;
-  paperIngestMaxPosts: number;
-  scoutSourcesPerRun: number;
+  publishHoursUTC: number[];
+  feedGroups: number;
+  ingestPostsPerRun: number;
+  /** Lower, because ranking, summaries and sending share the 50 external requests of the run. */
+  ingestPostsPerPublishRun: number;
   shortlistSize: number;
   maxItemsPerEdition: number;
 }
 
+// A run checks the hourly sources and every third of the rest (feedGroups), so neighbours in this list are checked in different hours.
 const FEEDS_PRODUCTION: Record<string, FeedEntry> = {
-  arxiv_cscr: {
-    url: "https://rss.arxiv.org/rss/cs.CR",
-    pdfLink: true,
-    dedup: "link",
-    maxItems: 10,
-    maxBodyTotal: 4000,
-    kind: "paper",
-    categoryPriority: {
-      "cs.CR": 3,
-      "cs.AI": 3,
-      "cs.LG": 3,
-      "cs.CL": 3,
-      "cs.SE": 2,
-      "cs.NI": 2,
-      "cs.DC": 2,
-    },
-    categoryPriorityThreshold: 2,
-  },
-  portswigger_research: {
-    url: "https://portswigger.net/research/rss",
-    enrichAfterPass: true,
-  },
-  elastic_security_labs: "https://www.elastic.co/security-labs/rss/feed.xml",
-  google_online_security: "http://feeds.feedburner.com/GoogleOnlineSecurityBlog",
-  google_project_zero: "https://googleprojectzero.blogspot.com/feeds/posts/default",
-  datadog_security: "https://securitylabs.datadoghq.com/rss/feed.xml",
-  doyensec: "https://blog.doyensec.com/atom.xml",
-  trailofbits: "https://blog.trailofbits.com/feed/",
-  cloudflare_research: "https://blog.cloudflare.com/tag/research/rss",
-  raesene: { url: "https://raesene.github.io/feed.xml", tier: "scout" },
-  unskilled: { url: "https://unskilled.blog/index.xml", tier: "scout" },
-  rami_mac: { url: "https://ramimac.me/feed.xml", tier: "scout" },
-  kanenarraway: { url: "https://kanenarraway.com/index.xml", tier: "scout" },
-  oblique_security: { url: "https://oblique.security/blog/feed.xml", tier: "scout" },
-  pilotprotocol: { url: "https://pilotprotocol.network/blog/feed.xml", tier: "scout" },
-  philvenables: {
-    url: "https://www.philvenables.com/blog-feed.xml",
-    kind: "analysis",
-    enrichAfterPass: true,
-  },
   hackernews_security: {
-    url: "https://hnrss.org/frontpage?points=50",
-    enrichBody: true,
-    tier: "discovery",
+    url: "https://hn.algolia.com/api/v1/search_by_date?tags=story&numericFilters=points>=50",
+    format: "hn",
+    lookbackDays: 2,
+    hourly: true,
   },
-  lobsters_security: {
-    url: "https://lobste.rs/t/security.rss",
-    enrichBody: true,
-    tier: "discovery",
-  },
+  lobsters_security: "https://lobste.rs/t/security.rss",
+  tldr_sec: { url: "https://tldrsec.com/feed.xml", format: "newsletter" },
+  google_project_zero: "https://projectzero.google/feed.xml",
+  datadog_security: "https://securitylabs.datadoghq.com/rss/feed.xml",
+  portswigger_research: "https://portswigger.net/research/rss",
+  trailofbits: "https://blog.trailofbits.com/feed/",
+  doyensec: "https://blog.doyensec.com/atom.xml",
+  elastic_security_labs: "https://www.elastic.co/security-labs/rss/feed.xml",
+  wiz: "https://www.wiz.io/feed/rss.xml",
+  specterops: "https://specterops.io/feed/",
+  watchtowr: "https://labs.watchtowr.com/rss/",
+  synacktiv: "https://www.synacktiv.com/en/feed/lastblog.xml",
+  quarkslab: "https://blog.quarkslab.com/feeds/all.rss.xml",
+  google_online_security: "https://blog.google/security/rss/",
+  cloudflare_research: "https://blog.cloudflare.com/tag/research/rss",
+  embracethered: "https://embracethered.com/blog/index.xml",
+  metr: "https://metr.org/feed.xml",
+  filippo: "https://words.filippo.io/rss/",
+  raesene: "https://raesene.github.io/feed.xml",
+  rami_mac: "https://ramimac.me/feed.xml",
+  unskilled: "https://unskilled.blog/index.xml",
+  kanenarraway: "https://kanenarraway.com/index.xml",
+  oblique_security: "https://oblique.security/blog/feed.xml",
+  philvenables: { url: "https://www.philvenables.com/blog-feed.xml", kind: "analysis" },
 };
 
 const FEEDS_DEVELOPMENT: Record<string, FeedEntry> = {
@@ -105,21 +93,24 @@ export default function config(env: Env): AppConfig {
     gateModel: "@cf/zai-org/glm-4.7-flash",
     rankModel: "@cf/qwen/qwen3.8-27b",
     summaryModel: "@cf/google/gemma-4-26b-a4b-it",
-    minBodyChars: 100,
+    fullTextChars: 1500,
+    minReadableChars: 500,
     maxBodyTotal: 10000,
     tailSize: 1500,
     feedTimeoutMs: 10000,
-    maxLookbackDays: 2,
+    maxLookbackDays: 7,
     neuronDailyLimit: 10000,
+    neuronIngestLimit: 7500,
     editorialGatePrompt: EDITORIAL_GATE_PROMPT,
     editorialRankPrompt: EDITORIAL_RANK_PROMPT,
     editorialSummaryPrompt: EDITORIAL_SUMMARY_PROMPT,
     gateMaxBodyChars: 5000,
-    storyIngestMaxPosts: 10,
-    paperIngestMaxPosts: 10,
-    scoutSourcesPerRun: 3,
+    publishHoursUTC: [8, 12, 16],
+    feedGroups: 3,
+    ingestPostsPerRun: 8,
+    ingestPostsPerPublishRun: 5,
     shortlistSize: 12,
-    maxItemsPerEdition: 2,
+    maxItemsPerEdition: 3,
   };
 
   const environments: Record<string, AppConfig> = {

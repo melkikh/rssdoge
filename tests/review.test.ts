@@ -7,7 +7,7 @@ import worker from "../src/index";
 const now = new Date();
 const link = "https://example.com/post";
 const candidate: Candidate = {
-  id: link, link, title: "Article", source: "blog", kind: "story", tier: "core",
+  id: link, link, title: "Article", source: "blog", kind: "story",
   publishedAt: now.toISOString(), discoveredAt: now.toISOString(), body: "PRIVATE_CANDIDATE_BODY",
   verdict: { decision: "keep", interest: 4, novelty: 4, practical: 4, evidence: 4, topic: "isolation", reason: "Concrete result" },
   summaryAttempts: 0,

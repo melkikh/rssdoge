@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import config from "../src/config";
-import { resolveFeed } from "../src/enrich";
+import { resolveFeed } from "../src/feed";
 
 const env = { ENVIRONMENT: "production", TELEGRAM_TOKEN: "t", SENTRY_DSN: "d" } as any;
 
@@ -13,37 +13,26 @@ describe("config feeds", () => {
     expect(c.summaryModel).toBe("@cf/google/gemma-4-26b-a4b-it");
   });
 
-  it("Elastic is a plain news feed (string entry, all defaults)", () => {
-    expect(c.feeds).toHaveProperty("elastic_security_labs");
-    const f = resolveFeed(c.feeds.elastic_security_labs);
-    expect(f.dedup).toBe("date");
-    expect(f.kind).toBe("story");
-    expect(f.tier).toBe("core");
+  it("scans no arXiv feed directly and has no removed sources", () => {
+    for (const [tag, entry] of Object.entries(c.feeds)) {
+      expect(resolveFeed(entry).url, tag).not.toContain("arxiv.org");
+      expect(resolveFeed(entry).url, tag).toMatch(/^https:/);
+    }
+    for (const removed of ["arxiv_cscr", "pilotprotocol", "bruce_schneier", "netsec", "opennet"]) expect(c.feeds).not.toHaveProperty(removed);
   });
 
-  it("puts arXiv in the paper lane with link dedup and no PDF enrichment", () => {
-    const f = resolveFeed(c.feeds.arxiv_cscr);
-    expect(f.readPdf).toBe(false);
-    expect(f.dedup).toBe("link");
-    expect(f.kind).toBe("paper");
-    expect(f.maxItems).toBeGreaterThan(0);
-    expect(f.maxBodyTotal).toBeGreaterThan(0);
-    expect(f.categoryPriorityThreshold).toBe(2);
-    expect(f.categoryPriority?.["cs.CR"]).toBe(3);
-  });
-
-  it("keeps Phil Venables as analysis and removes the noisy source set", () => {
+  it("uses special formats only where needed", () => {
+    expect(resolveFeed(c.feeds.hackernews_security).format).toBe("hn");
+    expect(resolveFeed(c.feeds.tldr_sec).format).toBe("newsletter");
     expect(resolveFeed(c.feeds.philvenables).kind).toBe("analysis");
-    expect(resolveFeed(c.feeds.philvenables).enrichAfterPass).toBe(true);
-    for (const removed of [
-      "bruce_schneier", "netsec", "opennet", "google_research", "meta_engineering",
-      "google_security", "rapid7", "tailscale", "teleport", "okta_security", "sysdig",
-      "cloudflare_security", "badprivacy",
-    ]) expect(c.feeds).not.toHaveProperty(removed);
+    expect(resolveFeed(c.feeds.wiz)).toMatchObject({ kind: "story", format: "rss" });
   });
 
-  it("adds HN and Lobsters only as discovery sources", () => {
-    expect(resolveFeed(c.feeds.hackernews_security).tier).toBe("discovery");
-    expect(resolveFeed(c.feeds.lobsters_security).tier).toBe("discovery");
+  it("fits the external request limit of the Workers Free plan in every run", () => {
+    const entries = Object.values(c.feeds).map(resolveFeed);
+    const feeds = Math.ceil(entries.length / c.feedGroups) + entries.filter((feed) => feed.hourly).length;
+    // Per post: page, one redirect, conversion and gate. Per edition: rank, summaries, send.
+    expect(feeds + c.ingestPostsPerRun * 4).toBeLessThanOrEqual(50);
+    expect(feeds + c.ingestPostsPerPublishRun * 4 + 1 + c.maxItemsPerEdition + 1).toBeLessThanOrEqual(50);
   });
 });

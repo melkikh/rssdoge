@@ -1,7 +1,7 @@
 import type { AppConfig, Env } from "./config";
 import type { Stats } from "./kv";
-import { getFeedConfig } from "./enrich";
-import { canonicalCandidateId, type Candidate, type EditorialVerdict } from "./curation";
+import { getFeedConfig } from "./feed";
+import { canonicalCandidateId, type Candidate, type EditorialVerdict, type SourceCurationStats } from "./curation";
 import { JOURNAL_DAYS, JOURNAL_LIMIT, type JournalEntry } from "./journal";
 import { articleReviewId, decisionReviewId } from "./review";
 
@@ -21,60 +21,42 @@ function formatTs(iso: string | null | undefined): string {
   }).format(d);
 }
 
-type Freshness = "fresh" | "aging" | "stale" | "unknown";
-
-function freshnessBadge(lastPostAt: string | null): { label: string; cls: Freshness } {
-  if (!lastPostAt) return { label: "no data", cls: "unknown" };
-  const days = (Date.now() - new Date(lastPostAt).getTime()) / 86_400_000;
-  const label = `${Math.floor(days)}d`;
-  if (days < 4) return { label, cls: "fresh" };
-  if (days < 7) return { label, cls: "aging" };
-  return { label, cls: "stale" };
-}
+/** A source silent for this long may have moved: the old Google Security and Project Zero feeds went unnoticed. */
+const SILENT_DAYS = 90;
 
 export interface TagStatus {
   tag: string;
   url: string;
-  dedup: "date" | "link";
-  updated_at: string | null;
   last_post_at: string | null;
   last_run_at: string | null;
-  last_post_count: number | null;
-  offtopic_count: number | null;
-  seen_count: number | null;
-  freshness: Freshness;
+  silent_days: number | null;
+  received: number;
+  kept: number;
+  published: number;
 }
 
 export function buildTagStatuses(
   config: AppConfig,
   stats: Stats | null,
-  ages: Record<string, string>,
-  seen: Record<string, string[]>,
+  sourceStats: Record<string, SourceCurationStats>,
+  now = new Date(),
 ): TagStatus[] {
   return Object.keys(config.feeds)
     .map((tag) => {
-      const feedStat = stats?.feeds[tag];
-      const feed = getFeedConfig(config.feeds, tag);
-      const dedup = feed?.dedup ?? "date";
-      const lastPostAt = feedStat?.lastPostAt ?? null;
+      const lastPostAt = stats?.feeds[tag]?.lastPostAt ?? null;
+      const days = lastPostAt ? Math.floor((now.getTime() - Date.parse(lastPostAt)) / 86_400_000) : 0;
       return {
         tag,
-        url: feed?.url ?? "",
-        dedup,
-        updated_at: ages[tag] ?? null,
+        url: getFeedConfig(config.feeds, tag)?.url ?? "",
         last_post_at: lastPostAt,
-        last_run_at: feedStat?.lastRunAt ?? null,
-        last_post_count: feedStat?.lastPostCount ?? null,
-        offtopic_count: feedStat?.lastOfftopicCount ?? null,
-        seen_count: dedup === "link" ? (seen[tag]?.length ?? 0) : null,
-        freshness: freshnessBadge(feedStat?.lastRunAt ?? null).cls,
+        last_run_at: stats?.feeds[tag]?.lastRunAt ?? null,
+        silent_days: days >= SILENT_DAYS ? days : null,
+        received: sourceStats[tag]?.fetched ?? 0,
+        kept: sourceStats[tag]?.kept ?? 0,
+        published: sourceStats[tag]?.published ?? 0,
       };
     })
-    .sort((a, b) => {
-      const ta = a.last_post_at ? new Date(a.last_post_at).getTime() : 0;
-      const tb = b.last_post_at ? new Date(b.last_post_at).getTime() : 0;
-      return ta - tb;
-    });
+    .sort((a, b) => (a.last_post_at ?? "").localeCompare(b.last_post_at ?? ""));
 }
 
 export function publicCandidate(candidate: Candidate) {
@@ -95,7 +77,7 @@ export type StatusActivity = {
 
 const outcomes: Record<JournalEntry["outcome"], string> = {
   rejected: "Отсеяна", kept: "Прошла оценку", not_selected: "Не вошла в выпуск", published: "Опубликована",
-  deferred: "Не вошла в выпуск", expired: "Не опубликована", error: "Ошибка", completed: "Завершено",
+  deferred: "Отложена", expired: "Не опубликована", error: "Ошибка", completed: "Завершено",
   partial: "Есть ошибки", empty: "Пустой выпуск", failed: "Сбой запуска",
 };
 
@@ -105,7 +87,9 @@ const sourceNames: Record<string, string> = {
   doyensec: "Doyensec", trailofbits: "Trail of Bits", cloudflare_research: "Cloudflare Research",
   raesene: "Raesene", unskilled: "Unskilled", rami_mac: "Rami McCarthy", kanenarraway: "Kane Narraway",
   oblique_security: "Oblique Security", pilotprotocol: "Pilot Protocol", philvenables: "Phil Venables",
-  hackernews_security: "Hacker News", lobsters_security: "Lobsters",
+  hackernews_security: "Hacker News", lobsters_security: "Lobsters", tldr_sec: "tl;dr sec", wiz: "Wiz",
+  specterops: "SpecterOps", watchtowr: "watchTowr", synacktiv: "Synacktiv", quarkslab: "Quarkslab",
+  embracethered: "Embrace the Red", filippo: "Filippo Valsorda", metr: "METR",
 };
 
 function sourceName(source: string): string {
@@ -171,21 +155,15 @@ export function renderStatusHtml(
 ): string {
   const neuronPct = Math.min(100, Math.round((neuronsToday / config.neuronDailyLimit) * 100));
   const rows = tags
-    .map((t) => {
-      const seenCol =
-        t.dedup === "link"
-          ? `<td class="num">${t.seen_count ?? 0}</td>`
-          : `<td class="muted">—</td>`;
-      return `<tr>
+    .map((t) => `<tr>
         <td>${articleLink(sourceName(t.tag), t.url)}</td>
         <td>${formatTs(t.last_post_at)}</td>
         <td>${formatTs(t.last_run_at)}</td>
-        <td class="num">${t.last_post_count ?? "—"}</td>
-        <td class="num">${t.offtopic_count ?? "—"}</td>
-        ${seenCol}
-        <td>${t.last_run_at ? "проверялся" : "нет данных"}</td>
-      </tr>`;
-    })
+        <td class="num">${t.received}</td>
+        <td class="num">${t.kept}</td>
+        <td class="num">${t.published}</td>
+        <td>${!t.last_run_at ? "ещё не проверялся" : t.silent_days ? `молчит ${t.silent_days} дн.` : "проверяется"}</td>
+      </tr>`)
     .join("\n");
 
   const latest = (stage: "ingest" | "publish") => activity.journal.find((entry) => entry.stage === stage);
@@ -203,11 +181,8 @@ export function renderStatusHtml(
     rejected: "Отсеяны", errors: "Ошибки", all: "Журнал запусков",
   };
   const view = views[activity.view] ? activity.view : "decisions";
-  const source = activity.source || "blogs";
-  const isArxiv = (tag: string) => tag.startsWith("arxiv_");
-  const matchesSource = (tag?: string) => source === "all" || (source === "blogs"
-    ? !tag || !isArxiv(tag)
-    : source === "arxiv" ? !!tag && isArxiv(tag) : tag === source);
+  const source = activity.source || "all";
+  const matchesSource = (tag?: string) => source === "all" || tag === source;
   const currentIds = new Set(activity.candidates.map((candidate) => canonicalCandidateId(candidate.link)));
   const isWaiting = (entry: JournalEntry) => !!entry.link && currentIds.has(canonicalCandidateId(entry.link))
     && ["kept", "not_selected", "deferred"].includes(entry.outcome);
@@ -279,9 +254,6 @@ export function renderStatusHtml(
   .section-head { margin-top: 1.5rem; } .section-head span { font-size: .8rem; color: #8b949e; }
   .help { color: #8b949e; font-size: .8rem; margin: .7rem 0; }
   .filters { display: flex; align-items: end; flex-wrap: wrap; gap: 1rem; margin: 1.1rem 0; }
-  .source-tabs { display: flex; gap: .3rem; flex-wrap: wrap; }
-  .source-tabs a { border: 1px solid #30363d; border-radius: 6px; padding: .4rem .8rem; color: #c9d1d9; font-size: .85rem; }
-  .source-tabs a[aria-current="page"] { background: #1b3048; color: #a5d4ff; border-color: #5287b8; }
   form { display: flex; gap: .5rem; flex-wrap: wrap; align-items: end; }
   label { font-size: .75rem; color: #8b949e; } select { display: block; margin-top: .2rem; max-width: 100%; }
   select, button { background: #161b22; border: 1px solid #30363d; color: #c9d1d9; border-radius: 5px; padding: .45rem .6rem; font: inherit; }
@@ -321,17 +293,17 @@ export function renderStatusHtml(
 <header><h1><a href="https://github.com/melkikh/rssdoge" target="_blank" rel="noopener">rssdoge</a> / решения редактора</h1><span>Время — МСК · <a href="?format=json">JSON</a></span></header>
 ${activity.unavailable ? '<p class="notice">Журнал сейчас недоступен. Остальной статус показан независимо от него.</p>' : ""}
 <div class="stats">${runCard("ingest")}${runCard("publish")}
-  <div class="stat" id="S3"><span>${reviewBadge("S3")} Ждут отбора</span><strong>${pools.stories + pools.papers}</strong><small>Блоги: ${pools.stories} · arXiv: ${pools.papers}</small></div>
+  <div class="stat" id="S3"><span>${reviewBadge("S3")} Ждут отбора</span><strong>${pools.stories + pools.papers}</strong><small>Из них научных статей: ${pools.papers}</small></div>
   <div class="stat" id="S4"><span>${reviewBadge("S4")} Ошибок сегодня (UTC)</span><strong><a href="?view=errors&amp;source=all">${activity.unavailable ? "—" : errorsToday}</a></strong><small>Neurons ≈ ${neuronsToday} / ${config.neuronDailyLimit}</small><div class="bar"><div class="bar-fill" style="width:${neuronPct}%"></div></div></div>
 </div>
 <section aria-labelledby="decisions-title"><div class="section-head"><h2 id="decisions-title">Статьи и решения</h2><span>Последние ${JOURNAL_DAYS} дней · до ${JOURNAL_LIMIT} событий</span></div>
-<div class="filters" id="S5">${reviewBadge("S5")}<nav class="source-tabs" aria-label="Группа источников">${Object.entries({ blogs: "Блоги", arxiv: "arXiv", all: "Все" }).map(([key, label]) => `<a href="${filterUrl(key)}"${source === key ? ' aria-current="page"' : ""}>${label}</a>`).join("")}</nav>
+<div class="filters" id="S5">${reviewBadge("S5")}
 <form method="get" onchange="this.requestSubmit()"><label>Источник<select name="source" aria-label="Источник">
-${Object.entries({ blogs: "Все, кроме arXiv", arxiv: "Только arXiv", all: "Все источники" }).map(([key, label]) => `<option value="${key}"${source === key ? " selected" : ""}>${label}</option>`).join("")}
+<option value="all"${source === "all" ? " selected" : ""}>Все источники</option>
 <optgroup label="Отдельный источник">${sources.map((tag) => `<option value="${escapeHtml(tag)}"${source === tag ? " selected" : ""}>${escapeHtml(sourceName(tag))}</option>`).join("")}</optgroup></select></label>
 <label>Результат<select name="view" aria-label="Результат">${Object.entries(views).map(([key, label]) => `<option value="${key}"${key === view ? " selected" : ""}>${label}</option>`).join("")}</select></label><noscript><button type="submit">Показать</button></noscript></form></div>
-<p class="help">${source === "blogs" ? "arXiv скрыт — открой вкладку выше, чтобы посмотреть исследования. " : ""}${view === "all" || view === "errors" ? "События запусков, от новых к старым." : "Одна строка на статью, последнее решение. Оценки — первичная проверка модели, от 1 до 5."}</p>
-<p class="help">«Ждёт отбора» — ещё может попасть в ближайший выпуск. По будням в 11:00, 15:00 и 19:00 МСК выбираем 0–${config.maxItemsPerEdition} материала из блогов и arXiv вместе.</p>
+<p class="help">${view === "all" || view === "errors" ? "События запусков, от новых к старым." : "Одна строка на статью, последнее решение. Оценки — первичная проверка модели, от 1 до 5."}</p>
+<p class="help">«Ждёт отбора» — ещё может попасть в ближайший выпуск. По будням в 11:00, 15:00 и 19:00 МСК выбираем до ${config.maxItemsPerEdition} материалов. Источники проверяются круглосуточно: Hacker News каждый час, остальные раз в ${config.feedGroups} часа.</p>
 <p class="help">Нажми на ID статьи или блока, чтобы скопировать его, и вставь в чат. ID статьи постоянный; история доступна, пока хранится в журнале.</p>
 <div class="list-head" aria-hidden="true"><span>Источник</span><span>Статья и оценки</span><span>Результат</span></div>
 ${decisions || `<p class="empty">${activity.journal.length || activity.candidates.length ? "Под этот фильтр записей нет." : "История появится после следующего запуска. Старые решения не восстанавливаются."}</p>`}</section>
@@ -339,14 +311,14 @@ ${decisions || `<p class="empty">${activity.journal.length || activity.candidate
 <p class="muted">Редкий выход статей сам по себе не означает сбой источника. Ошибки загрузки видны в журнале.</p>
 <div class="table-wrap"><table>
   <thead><tr>
-    <th>Источник</th><th>Последняя статья</th><th>Успешная проверка</th><th>Статей (посл.)</th><th>Вне категорий</th><th>Seen</th><th>Проверки</th>
+    <th>Источник</th><th>Последняя статья</th><th>Успешная проверка</th><th>Получено</th><th>Прошли оценку</th><th>Опубликовано</th><th>Состояние</th>
   </tr></thead>
   <tbody>
 ${rows}
   </tbody>
 </table></div>
 <p class="technical">Последний сбор: ${formatTs(stats?.lastRunAt)} · Последний завершённый выпуск: ${formatTs(pools.last_slot)}</p></details>
-<footer>${escapeHtml(env.ENVIRONMENT ?? "—")} · ${escapeHtml(env.RELEASE ?? "—")} · сборка ${escapeHtml(env.BUILD_TIME ?? "—")}<br>Сырые ответы моделей и стеки ошибок — в Glitchtip. Здесь только решения и краткая диагностика.</footer>
+<footer>${escapeHtml(env.ENVIRONMENT ?? "—")} · ${escapeHtml(env.RELEASE ?? "—")} · сборка ${escapeHtml(env.BUILD_TIME ?? "—")}<br>Сырые ответы моделей и стеки ошибок — в /debug/errors. Здесь только решения и краткая диагностика.</footer>
 <script>
   document.querySelectorAll('button[data-copy-id]').forEach(button => {
     button.addEventListener('click', event => {

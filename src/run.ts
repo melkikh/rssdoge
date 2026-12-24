@@ -1,29 +1,25 @@
 import type { ErrorTracker } from "./alerts";
 import type { AppConfig, Env } from "./config";
-import type { Candidate, CurationState } from "./curation";
+import type { Candidate, CandidateKind, CurationState, SourceCurationStats } from "./curation";
 import {
   addCandidates,
   addSourceStats,
   buildShortlist,
+  CANDIDATE_DAYS,
   canonicalCandidateId,
+  dropPublishedStories,
   qualityRejection,
   prepareBodyExcerpt,
   pruneCurationState,
+  recentlyPublished,
   recordSummaryFailures,
   removePublished,
 } from "./curation";
-import { editorialGateDetailed, rankCandidatesDetailed, summarizePostDetailed } from "./ai";
-import type { Post } from "./feed";
-import { fetchFeed } from "./feed";
-import {
-  arxivPdfUrl,
-  categoryPriorityFilter,
-  enrichPostBody,
-  getFeedConfig,
-  resolveFeed,
-  type EnrichBudget,
-  type ResolvedFeed,
-} from "./enrich";
+import { editorialGateDetailed, rankCandidatesDetailed, summarizePostDetailed, type SummaryRejection } from "./ai";
+import type { Post, ResolvedFeed } from "./feed";
+import { fetchFeed, getFeedConfig, resolveFeed } from "./feed";
+import { LinkBook, linkKey, MAX_ATTEMPTS, type LinkMemory } from "./links";
+import { readPage } from "./page";
 import { KV } from "./kv";
 import { Telegram } from "./telegram";
 import { chunkParts, createPostMarkdown, TELEGRAM_MAX_MESSAGE } from "./utils";
@@ -37,13 +33,18 @@ export type RunContext = {
   journal?: DecisionJournal;
 };
 
-type FetchResult = {
-  posts: Post[];
-  failedTags: Set<string>;
-  feedLinksByTag: Record<string, string[]>;
-  offtopicByTag: Record<string, number>;
-  availableByTag: Record<string, number>;
-};
+const DAY_MS = 86_400_000;
+
+/** Editions go out on weekdays; every other hourly run only collects. */
+export function isPublishSlot(now: Date, hours: number[]): boolean {
+  const day = now.getUTCDay();
+  return day >= 1 && day <= 5 && hours.includes(now.getUTCHours());
+}
+
+export function sourcesForRun<T>(sources: T[], now: Date, groups: number, hourly: (source: T) => boolean = () => false): T[] {
+  const hour = Math.floor(now.getTime() / 3_600_000);
+  return sources.filter((source, index) => hourly(source) || index % groups === hour % groups);
+}
 
 function capture(ctx: RunContext, message: string, cause: unknown, decision?: Decision) {
   if (decision) ctx.journal?.add(decision);
@@ -67,10 +68,12 @@ async function saveCuration(ctx: RunContext, state: CurationState) {
 
 function pruneForRun(state: CurationState, ctx: RunContext, now: Date): CurationState {
   const pruned = pruneCurationState(state, now);
+  // A source removed from the config leaves the pool too.
+  pruned.candidates = pruned.candidates.filter((candidate) => candidate.source in ctx.config.feeds);
   const retained = new Set(pruned.candidates.map((candidate) => candidate.id));
   for (const candidate of state.candidates) {
-    if (candidate.kind !== "paper" && !retained.has(candidate.id)) ctx.journal?.add({
-      ...article(candidate), stage: "pool", outcome: "expired", reason: "Истёк срок хранения в пуле: 3 дня. Статья не опубликована.",
+    if (candidate.source in ctx.config.feeds && !retained.has(candidate.id)) ctx.journal?.add({
+      ...article(candidate), stage: "pool", outcome: "expired", reason: `Истёк срок хранения в пуле: ${CANDIDATE_DAYS} дней. Статья не опубликована.`,
     });
   }
   return pruned;
@@ -87,50 +90,45 @@ async function persistNeurons(ctx: RunContext, delta: number) {
   }
 }
 
-function displayLink(feed: ResolvedFeed, link: string): string {
-  return feed.pdfLink ? (arxivPdfUrl(link) ?? link) : link;
-}
+type FetchedFeed = { tag: string; feed: ResolvedFeed; posts: Post[] };
 
-async function fetchSources(
-  ctx: RunContext,
-  sources: Array<[string, ResolvedFeed]>,
-  ages: Record<string, string>,
-  seen: Record<string, string[]>,
-  now: Date,
-): Promise<FetchResult> {
-  const failedTags = new Set<string>();
-  const feedLinksByTag: Record<string, string[]> = {};
-  const offtopicByTag: Record<string, number> = {};
-  const availableByTag: Record<string, number> = {};
-  const floor = now.getTime() - ctx.config.maxLookbackDays * 86_400_000;
+async function fetchSources(ctx: RunContext, sources: Array<[string, ResolvedFeed]>, now: Date): Promise<FetchedFeed[]> {
   const results = await Promise.all(sources.map(async ([tag, feed]) => {
-    const cursor = ages[tag] ? new Date(ages[tag]).getTime() : 0;
-    const since = feed.dedup === "link" ? new Date(0) : new Date(Math.max(cursor, floor));
     try {
-      const items = await fetchFeed(feed.url, {
-        since,
+      const posts = await fetchFeed(feed, {
         tag,
-        maxBodyTotal: feed.maxBodyTotal ?? ctx.config.maxBodyTotal,
+        now,
+        since: lookbackFloor(ctx, feed, now),
+        maxBodyTotal: ctx.config.maxBodyTotal,
         timeoutMs: ctx.config.feedTimeoutMs,
       });
-      feedLinksByTag[tag] = items.map((post) => post.link);
-      const relevant = categoryPriorityFilter(items, feed);
-      if (feed.categoryPriority) offtopicByTag[tag] = items.length - relevant.length;
-      const unseen = feed.dedup === "link"
-        ? relevant.filter((post) => !(seen[tag] ?? []).includes(post.link))
-        : relevant;
-      const ordered = [...unseen].sort((a, b) => b.date.getTime() - a.date.getTime());
-      availableByTag[tag] = ordered.length;
-      return feed.maxItems === undefined ? ordered : ordered.slice(0, feed.maxItems);
+      return { tag, feed, posts };
     } catch (err) {
-      failedTags.add(tag);
       capture(ctx, `Failed to fetch '${tag}' feed`, err, {
-        source: tag, stage: "fetch", outcome: "error", code: "fetch_failed", reason: "Не удалось получить или разобрать RSS. Источник будет проверен следующим запуском.",
+        source: tag, stage: "fetch", outcome: "error", code: "fetch_failed", reason: "Не удалось получить или разобрать ленту. Следующая проверка через несколько часов, статьи не теряются.",
       });
-      return [];
+      return null;
     }
   }));
-  return { posts: results.flat(), failedTags, feedLinksByTag, offtopicByTag, availableByTag };
+  return results.filter((result): result is FetchedFeed => result !== null);
+}
+
+function lookbackFloor(ctx: RunContext, feed: ResolvedFeed, now: Date): Date {
+  return new Date(now.getTime() - (feed.lookbackDays ?? ctx.config.maxLookbackDays) * DAY_MS);
+}
+
+/**
+ * New posts of one feed. Novelty is decided by link, never by comparing dates with the previous run:
+ * feeds that stamp posts with midnight publish them "in the past".
+ */
+export function selectNewPosts(posts: Post[], book: LinkBook, floor: Date): Post[] {
+  const undated = posts.filter((post) => post.undated);
+  // First sight of a feed without dates: its archive cannot be told from news, so it only sets the baseline.
+  const baseline = undated.length > 0 && !undated.some((post) => book.knows(post.link));
+  const fresh = posts.filter((post) => !book.knows(post.link) && (post.undated ? !baseline : post.date >= floor));
+  // An undated link stays in the feed for months; keep it remembered while it is listed.
+  for (const post of undated) if (baseline || book.knows(post.link)) book.remember(post.link);
+  return fresh;
 }
 
 export function roundRobinPosts(posts: Post[], limit: number, tagOrder: string[] = []): Post[] {
@@ -162,22 +160,6 @@ export function roundRobinPosts(posts: Post[], limit: number, tagOrder: string[]
   return result;
 }
 
-function cursorUpdates(
-  sources: Array<[string, ResolvedFeed]>,
-  failedTags: Set<string>,
-  fetchedTags: Set<string>,
-  maxProcessedDate: Record<string, Date>,
-  now: Date,
-): Record<string, Date> {
-  const updates: Record<string, Date> = {};
-  for (const [tag, feed] of sources) {
-    if (failedTags.has(tag) || feed.dedup === "link") continue;
-    if (maxProcessedDate[tag]) updates[tag] = maxProcessedDate[tag];
-    else if (!fetchedTags.has(tag)) updates[tag] = now;
-  }
-  return updates;
-}
-
 type PublicationBatch = {
   state: CurationState;
   neuronDelta: number;
@@ -185,31 +167,22 @@ type PublicationBatch = {
 };
 
 type IngestPersistence = PublicationBatch & {
-  cursors: Record<string, Date>;
-  processedLinks: Record<string, string[]>;
-  feedLinks: Record<string, string[]>;
+  /** false: nothing in the pool or statistics changed, no write is needed. */
+  stateChanged: boolean;
+  links: LinkMemory | null;
   stats: Parameters<KV["updateStats"]>[0];
 };
 
 export async function persistIngestResults(ctx: RunContext, result: IngestPersistence): Promise<void> {
-  await saveCuration(ctx, result.state);
+  if (result.stateChanged) await saveCuration(ctx, result.state);
   for (const decision of result.afterSave) ctx.journal?.add(decision);
 
-  if (Object.keys(result.cursors).length > 0) {
+  if (result.links) {
     try {
-      await ctx.kv.updateValues(result.cursors);
-    } catch (err) {
-      capture(ctx, "Failed to persist date cursors", err, {
-        stage: "storage", outcome: "error", code: "cursor_write", reason: "Не удалось сохранить позиции в RSS; возможна повторная обработка.",
-      });
-    }
-  }
-  if (Object.keys(result.feedLinks).length > 0) {
-    try {
-      await ctx.kv.updateSeen(result.processedLinks, result.feedLinks);
+      await ctx.kv.putLinks(result.links);
     } catch (err) {
       capture(ctx, "Failed to persist seen links", err, {
-        stage: "storage", outcome: "error", code: "seen_write", reason: "Не удалось сохранить обработанные ссылки; возможна повторная обработка.",
+        stage: "storage", outcome: "error", code: "links_write", reason: "Не удалось сохранить обработанные ссылки; возможна повторная обработка.",
       });
     }
   }
@@ -223,91 +196,101 @@ export async function persistIngestResults(ctx: RunContext, result: IngestPersis
   }
 }
 
+/** Research papers reach the pool only through links; they keep their stricter quality floor. */
+export function postKind(link: string, feedKind: CandidateKind): CandidateKind {
+  try {
+    return /(?:^|\.)arxiv\.org$/.test(new URL(link).hostname) ? "paper" : feedKind;
+  } catch {
+    return feedKind;
+  }
+}
+
 async function ingest(
   env: Env,
   ctx: RunContext,
   now: Date,
-  lane: "story" | "paper",
+  maxPosts: number,
   storedState: CurationState,
 ): Promise<IngestPersistence> {
-  const laneSources = Object.entries(ctx.config.feeds)
-    .map(([tag, entry]) => [tag, resolveFeed(entry)] as [string, ResolvedFeed])
-    .filter(([, feed]) => lane === "paper" ? feed.kind === "paper" : feed.kind !== "paper");
-  let sources = laneSources;
-  if (lane === "story") {
-    const stable = laneSources.filter(([, feed]) => feed.tier !== "scout");
-    const scouts = laneSources.filter(([, feed]) => feed.tier === "scout");
-    const offset = scouts.length === 0 ? 0 : Math.floor(now.getTime() / 86_400_000) % scouts.length;
-    const rotated = [...scouts.slice(offset), ...scouts.slice(0, offset)];
-    sources = [...stable, ...rotated.slice(0, ctx.config.scoutSourcesPerRun)];
-  }
-  const [ages, seen] = await Promise.all([
-    ctx.kv.getAll(),
-    ctx.kv.getSeen(),
+  const allSources = Object.entries(ctx.config.feeds)
+    .map(([tag, entry]) => [tag, resolveFeed(entry)] as [string, ResolvedFeed]);
+  const sources = sourcesForRun(allSources, now, ctx.config.feedGroups, ([, feed]) => !!feed.hourly);
+  const [links, neuronsToday] = await Promise.all([ctx.kv.getLinks(), ctx.kv.getNeuronEstimate()]);
+  const book = new LinkBook(links, now);
+  const fetched = await fetchSources(ctx, sources, now);
+
+  const taken = new Set([
+    ...storedState.published.map((item) => linkKey(item.id)),
+    ...storedState.candidates.map((item) => linkKey(item.link)),
   ]);
-  const fetched = await fetchSources(ctx, sources, ages, seen, now);
-  const maxPosts = lane === "paper" ? ctx.config.paperIngestMaxPosts : ctx.config.storyIngestMaxPosts;
-  const specialTags = sources
-    .filter(([, feed]) => feed.kind === "analysis" || feed.tier === "discovery")
-    .map(([tag]) => tag);
-  const regularTags = sources
-    .filter(([, feed]) => feed.kind !== "analysis" && feed.tier !== "discovery")
-    .map(([tag]) => tag);
-  const offset = regularTags.length === 0
-    ? 0
-    : Math.floor(now.getTime() / 86_400_000) % regularTags.length;
-  const tagOrder = [...specialTags, ...regularTags.slice(offset), ...regularTags.slice(0, offset)];
-  const posts = roundRobinPosts(fetched.posts, maxPosts, tagOrder);
-  const fetchedTags = new Set(fetched.posts.map((post) => post.tag));
-  const maxProcessedDate: Record<string, Date> = {};
-  const processedLinks: Record<string, string[]> = {};
-  const candidates: Candidate[] = [];
-  const sourceStats: Record<string, { fetched: number; evaluated: number; kept: number; dropped: number; invalid: number }> = {};
-  for (const post of fetched.posts) {
-    const stats = sourceStats[post.tag] ??= { fetched: 0, evaluated: 0, kept: 0, dropped: 0, invalid: 0 };
-    stats.fetched++;
+  const fresh: Post[] = [];
+  for (const { feed, posts } of fetched) {
+    for (const post of selectNewPosts(posts, book, lookbackFloor(ctx, feed, now))) {
+      const key = linkKey(post.link);
+      if (taken.has(key)) continue;
+      taken.add(key);
+      fresh.push(post);
+    }
   }
-  const processingFailedTags = new Set<string>();
-  const enrichBudget: EnrichBudget = { remaining: lane === "story" ? 2 : 0, spent: 0 };
+  const posts = roundRobinPosts(fresh, maxPosts, sources.map(([tag]) => tag));
+
+  const candidates: Candidate[] = [];
+  const sourceStats: Record<string, SourceCurationStats> = {};
   let neuronDelta = 0;
+  let processed = 0;
+  let postponed = 0;
+  let gateAnswered = false;
+  const gateFailures: Post[] = [];
 
   for (const post of posts) {
-    const feed = getFeedConfig(ctx.config.feeds, post.tag)!;
-    const markProcessed = () => {
-      if (feed.dedup === "link") {
-        (processedLinks[post.tag] ??= []).push(post.link);
-      } else {
-        const previous = maxProcessedDate[post.tag];
-        if (!previous || post.date > previous) maxProcessedDate[post.tag] = post.date;
-      }
+    if (neuronsToday + neuronDelta >= ctx.config.neuronIngestLimit) {
+      ctx.journal?.add({
+        stage: "ingest", outcome: "deferred",
+        reason: `Дневной запас neurons для оценки исчерпан (${ctx.config.neuronIngestLimit}). Новые статьи дождутся следующего дня.`,
+      });
+      break;
+    }
+    const stats = sourceStats[post.tag] ??= { fetched: 0, evaluated: 0, kept: 0, dropped: 0, invalid: 0, published: 0 };
+    const kind = postKind(post.link, getFeedConfig(ctx.config.feeds, post.tag)!.kind);
+    const done = () => {
+      book.remember(post.link);
+      stats.fetched++;
+      processed++;
     };
 
     let body = post.body;
-    if (feed.enrichBody) {
-      const enriched = await enrichPostBody(post.link, feed, env, {
-        timeoutMs: ctx.config.feedTimeoutMs,
-        budget: enrichBudget,
+    if (post.retold || body.length < ctx.config.fullTextChars) {
+      const page = await readPage(post.link, env.AI, {
+        timeoutMs: ctx.config.feedTimeoutMs, minChars: ctx.config.minReadableChars,
       });
-      if (enriched.success) body = enriched.body;
-      else if (enriched.reason !== "budget") ctx.journal?.add({
-        ...article(post), stage: "enrich", outcome: "error", code: enriched.reason,
-        reason: "Не удалось получить текст страницы. Для gate используется доступный текст RSS.",
-      });
+      if (page.ok) body = page.text;
+      else {
+        const attempts = page.permanent ? MAX_ATTEMPTS : book.fail(post.link);
+        if (attempts < MAX_ATTEMPTS) {
+          postponed++;
+          continue;
+        }
+        // The feed's own text is the last resort: a newsletter paragraph or a long announcement.
+        if (body.length < ctx.config.minReadableChars) {
+          stats.dropped++;
+          ctx.journal?.add({
+            ...article(post), stage: "enrich", outcome: "rejected",
+            reason: `Не удалось прочитать текст: ${page.reason}. Оценки не было.`,
+          });
+          done();
+          continue;
+        }
+      }
     }
-    if (!post.title || !post.link || body.length < ctx.config.minBodyChars) {
-      sourceStats[post.tag].dropped++;
-      if (feed.kind !== "paper") ctx.journal?.add({
-        ...article(post), stage: "gate", outcome: "rejected",
-        reason: !post.title || !post.link ? "В RSS нет заголовка или ссылки." : `Недостаточно текста: ${body.length} символов, нужно ≥${ctx.config.minBodyChars}.`,
-      });
-      markProcessed();
+    if (!post.title) {
+      stats.dropped++;
+      done();
       continue;
     }
 
     try {
-      sourceStats[post.tag].evaluated++;
       const gate = await editorialGateDetailed(
-        { title: post.title, body, source: post.tag, kind: feed.kind },
+        { title: post.title, body, source: post.tag, kind },
         {
           ai: env.AI,
           model: ctx.config.gateModel,
@@ -315,10 +298,13 @@ async function ingest(
           maxBodyChars: ctx.config.gateMaxBodyChars,
         },
       );
-      neuronDelta += 2;
+      gateAnswered = true;
+      neuronDelta += gate.neurons;
+      stats.evaluated++;
       if (!gate.verdict) {
-        sourceStats[post.tag].invalid++;
-        processingFailedTags.add(post.tag);
+        stats.invalid++;
+        if (book.fail(post.link) >= MAX_ATTEMPTS) done();
+        else postponed++;
         capture(ctx, `Editorial gate returned an invalid verdict for '${post.title}' [${post.tag}]`, {
           rawOutput: gate.rawOutput.slice(0, 4000), finishReason: gate.finishReason,
         }, {
@@ -327,18 +313,18 @@ async function ingest(
         });
         continue;
       }
-      markProcessed();
-      const rejection = qualityRejection(feed.kind, gate.verdict);
+      done();
+      const rejection = qualityRejection(kind, gate.verdict);
       if (rejection) {
-        sourceStats[post.tag].dropped++;
-        if (feed.kind !== "paper") ctx.journal?.add({
+        stats.dropped++;
+        ctx.journal?.add({
           ...article(post), stage: "gate", outcome: "rejected", reason: rejection,
           model: ctx.config.gateModel, gate: gate.verdict,
         });
         continue;
       }
-      sourceStats[post.tag].kept++;
-      if (feed.kind !== "paper") ctx.journal?.add({
+      stats.kept++;
+      ctx.journal?.add({
         ...article(post), stage: "gate", outcome: "kept", reason: `Прошла gate: ${gate.verdict.reason}`,
         model: ctx.config.gateModel, gate: gate.verdict,
       });
@@ -346,23 +332,18 @@ async function ingest(
         id: canonicalCandidateId(post.link),
         title: post.title,
         link: post.link,
-        displayLink: displayLink(feed, post.link),
         source: post.tag,
-        kind: feed.kind,
-        tier: feed.tier,
+        kind,
         publishedAt: post.date.toISOString(),
         discoveredAt: now.toISOString(),
-        body: prepareBodyExcerpt(
-          body,
-          feed.maxBodyTotal ?? ctx.config.maxBodyTotal,
-          ctx.config.tailSize,
-        ),
+        body: prepareBodyExcerpt(body, ctx.config.maxBodyTotal, ctx.config.tailSize),
         verdict: gate.verdict,
         summaryAttempts: 0,
       });
     } catch (err) {
-      sourceStats[post.tag].invalid++;
-      processingFailedTags.add(post.tag);
+      stats.invalid++;
+      postponed++;
+      gateFailures.push(post);
       capture(ctx, `Editorial gate failed for '${post.title}' [${post.tag}]`, err, {
         ...article(post), stage: "gate", outcome: "error", model: ctx.config.gateModel,
         code: "request_failed", reason: "Вызов модели gate завершился ошибкой. Качество статьи не оценено.",
@@ -370,93 +351,59 @@ async function ingest(
     }
   }
 
-  const state = addSourceStats(
-    addCandidates(pruneForRun(storedState, ctx, now), candidates),
-    sourceStats,
-  );
-  const successfulFeedLinks: Record<string, string[]> = {};
-  for (const [tag, links] of Object.entries(fetched.feedLinksByTag)) {
-    if (!fetched.failedTags.has(tag) && getFeedConfig(ctx.config.feeds, tag)?.dedup === "link") {
-      successfulFeedLinks[tag] = links;
-    }
+  // When no call succeeded, Workers AI is down: that is not an attempt of the article.
+  if (gateAnswered) for (const post of gateFailures) {
+    if (book.fail(post.link) < MAX_ATTEMPTS) continue;
+    book.remember(post.link);
+    sourceStats[post.tag].fetched++;
+    processed++;
+    postponed--;
   }
+
+  const pruned = pruneForRun(storedState, ctx, now);
+  const stateChanged = Object.keys(sourceStats).length > 0
+    || pruned.candidates.length !== storedState.candidates.length
+    || pruned.published.length !== storedState.published.length;
   const postsByTag: Record<string, { count: number; maxDate: Date }> = {};
-  for (const post of fetched.posts) {
-    const current = postsByTag[post.tag];
-    if (!current) postsByTag[post.tag] = { count: 1, maxDate: post.date };
-    else {
-      current.count++;
-      if (post.date > current.maxDate) current.maxDate = post.date;
-    }
+  for (const { tag, posts } of fetched) {
+    const dates = posts.filter((post) => !post.undated).map((post) => post.date.getTime());
+    if (dates.length) postsByTag[tag] = { count: posts.length, maxDate: new Date(Math.max(...dates)) };
   }
-  const result: IngestPersistence = {
-    state,
-    cursors: cursorUpdates(
-      sources,
-      new Set([...fetched.failedTags, ...processingFailedTags]),
-      fetchedTags,
-      maxProcessedDate,
-      now,
-    ),
-    processedLinks,
-    feedLinks: successfulFeedLinks,
+  if (posts.length || ctx.journal?.hasErrors) ctx.journal?.add({
+    stage: "ingest", outcome: ctx.journal.hasErrors ? "partial" : "completed",
+    reason: `Новых ссылок: ${fresh.length}; обработано: ${processed}; прошли gate: ${candidates.length}; отложено до следующей попытки: ${postponed}; ждут очереди: ${fresh.length - processed - postponed}.`,
+  });
+  return {
+    state: addSourceStats(addCandidates(pruned, candidates), sourceStats),
+    stateChanged,
+    links: book.changed ? book.snapshot() : null,
     neuronDelta,
     afterSave: [],
-    stats: {
-      now,
-      ranTags: sources.map(([tag]) => tag).filter((tag) => !fetched.failedTags.has(tag)),
-      postsByTag,
-      offtopicByTag: fetched.offtopicByTag,
-    },
+    stats: { now, ranTags: fetched.map(({ tag }) => tag), postsByTag },
   };
-  for (const [tag, feed] of sources) {
-    if (feed.kind !== "paper" || fetched.failedTags.has(tag)) continue;
-    const counts = sourceStats[tag];
-    ctx.journal?.add({
-      source: tag, stage: "gate", outcome: "completed",
-      reason: `Получено: ${fetched.feedLinksByTag[tag]?.length ?? 0}; вне категорий: ${fetched.offtopicByTag[tag] ?? 0}; новых подходящих: ${fetched.availableByTag[tag] ?? 0}; проверено моделью: ${counts?.evaluated ?? 0}; отклонено: ${counts?.dropped ?? 0}; прошли gate: ${counts?.kept ?? 0}; ошибок gate: ${counts?.invalid ?? 0}.`,
-    });
-  }
-  ctx.journal?.add({
-    stage: "ingest", outcome: ctx.journal.hasErrors ? "partial" : "completed",
-    reason: `${lane === "paper" ? "Исследования" : "Блоги"}: обработано ${posts.length}, прошли gate ${candidates.length}.`,
-  });
-  return result;
 }
 
 function rankPromptCandidates(candidates: Candidate[]): string {
   return candidates.map((candidate) => candidate.id).join(",");
 }
 
-async function summarizeCandidate(
-  candidate: Candidate,
-  env: Env,
-  ctx: RunContext,
-  enrichBudget: EnrichBudget,
-): ReturnType<typeof summarizePostDetailed> {
-  const feed = getFeedConfig(ctx.config.feeds, candidate.source);
-  let body = candidate.body;
-  if (feed && (feed.enrichAfterPass || feed.readPdf)) {
-    const enriched = await enrichPostBody(candidate.link, feed, env, {
-      timeoutMs: ctx.config.feedTimeoutMs,
-      budget: enrichBudget,
-    });
-    if (enriched.success) body = enriched.body;
-    else if (enriched.reason !== "budget") ctx.journal?.add({
-      ...article(candidate), stage: "enrich", outcome: "error", code: enriched.reason,
-      reason: "Не удалось получить полный текст. Для summary используется сохранённый текст кандидата.",
-    });
-  }
+const SUMMARY_REJECTIONS: Record<SummaryRejection, string> = {
+  cjk: "Summary отклонена: посторонние CJK-символы в русском тексте.",
+  empty: "Модель вернула пустую summary.",
+  no_content: "Модель не нашла в тексте саму статью и вместо summary ответила редактору. Такой ответ не публикуется.",
+};
+
+async function summarizeCandidate(candidate: Candidate, env: Env, ctx: RunContext): ReturnType<typeof summarizePostDetailed> {
   const result = await summarizePostDetailed(
     {
       title: candidate.title,
-      body: `Kind: ${candidate.kind}\nSource: ${candidate.source}\n\n${body}`,
+      body: `Kind: ${candidate.kind}\nSource: ${candidate.source}\n\n${candidate.body}`,
     },
     {
       ai: env.AI,
       model: ctx.config.summaryModel,
       prompt: ctx.config.editorialSummaryPrompt,
-      maxBodyTotal: feed?.maxBodyTotal ?? ctx.config.maxBodyTotal,
+      maxBodyTotal: ctx.config.maxBodyTotal,
       tailSize: ctx.config.tailSize,
     },
   );
@@ -482,7 +429,13 @@ function fitOneMessage(parts: Array<{ candidate: Candidate; text: string }>) {
 
 export async function publish(env: Env, ctx: RunContext, now: Date, batch: PublicationBatch): Promise<void> {
   const maxItems = ctx.config.maxItemsPerEdition;
-  const shortlist = buildShortlist(batch.state, ctx.config.shortlistSize);
+  const { state: unpublished, duplicates } = dropPublishedStories(batch.state, now);
+  batch.state = unpublished;
+  for (const candidate of duplicates) batch.afterSave.push({
+    ...article(candidate), stage: "pool", outcome: "rejected", gate: candidate.verdict,
+    reason: "Дубль: эта история уже была в канале (та же CVE или почти тот же заголовок).",
+  });
+  const shortlist = buildShortlist(batch.state, ctx.config.shortlistSize, ctx.config.minReadableChars);
   if (shortlist.length === 0) {
     batch.state = removePublished(batch.state, [], now);
     batch.afterSave.push({ stage: "publish", outcome: "empty", reason: "Выпуск пуст: нет подходящих кандидатов в пуле." });
@@ -490,15 +443,15 @@ export async function publish(env: Env, ctx: RunContext, now: Date, batch: Publi
   }
 
   let ids: string[] | null = null;
-  batch.neuronDelta += 2;
   try {
     const ranked = await rankCandidatesDetailed(shortlist, {
       ai: env.AI,
       model: ctx.config.rankModel,
       prompt: ctx.config.editorialRankPrompt,
       maxItems,
-      recentTopics: batch.state.published.map((item) => item.topic),
+      recent: recentlyPublished(batch.state, now).slice(-60),
     });
+    batch.neuronDelta += ranked.neurons;
     ids = ranked.ids;
     if (ids === null) {
       capture(ctx, "Editorial ranking returned invalid output", {
@@ -532,16 +485,15 @@ export async function publish(env: Env, ctx: RunContext, now: Date, batch: Publi
   }
 
   const byId = new Map(shortlist.map((candidate) => [candidate.id, candidate]));
-  const enrichBudget: EnrichBudget = { remaining: maxItems, spent: 0 };
   const parts: Array<{ candidate: Candidate; text: string }> = [];
   const summaryFailures: string[] = [];
   for (const id of ids) {
     const candidate = byId.get(id);
     if (!candidate) continue;
     try {
-      const summary = await summarizeCandidate(candidate, env, ctx, enrichBudget);
+      const summary = await summarizeCandidate(candidate, env, ctx);
       const bullets = summary.bullets;
-      batch.neuronDelta += 40;
+      batch.neuronDelta += summary.neurons;
       if (!bullets) {
         summaryFailures.push(candidate.id);
         capture(ctx, `Summary was rejected for '${candidate.title}' [${candidate.source}]`, {
@@ -550,7 +502,7 @@ export async function publish(env: Env, ctx: RunContext, now: Date, batch: Publi
           ...article(candidate), stage: "summary", outcome: "error", model: ctx.config.summaryModel,
           code: summary.finishReason === "length" ? "truncated" : summary.rejectedReason ?? "empty",
           reason: summary.finishReason === "length" ? "Ответ summary обрезан лимитом токенов."
-            : summary.rejectedReason === "cjk" ? "Summary отклонена: посторонние CJK-символы в русском тексте." : "Модель вернула пустую summary.",
+            : SUMMARY_REJECTIONS[summary.rejectedReason ?? "empty"],
         });
         continue;
       }
@@ -560,7 +512,6 @@ export async function publish(env: Env, ctx: RunContext, now: Date, batch: Publi
           { title: candidate.title, tag: candidate.source, link: candidate.link },
           bullets,
           candidate.kind === "paper" ? "whitepaper" : undefined,
-          candidate.displayLink,
         ),
       });
     } catch (err) {
@@ -623,17 +574,21 @@ export async function runScheduled(
   ctx: RunContext,
 ): Promise<void> {
   const now = new Date(event.scheduledTime);
-  const hour = now.getUTCHours();
+  const publishing = isPublishSlot(now, ctx.config.publishHoursUTC);
   const journal = new DecisionJournal(now);
   const runCtx = { ...ctx, journal };
   let stage: "ingest" | "publish" = "ingest";
   try {
     const state = await ctx.kv.getCurationState();
     if (state.editions.slot && state.editions.slot >= now.toISOString()) return;
-    const batch = await ingest(env, runCtx, now, hour === 12 ? "paper" : "story", state);
-    stage = "publish";
+    const maxPosts = publishing ? ctx.config.ingestPostsPerPublishRun : ctx.config.ingestPostsPerRun;
+    const batch = await ingest(env, runCtx, now, maxPosts, state);
     try {
-      await publish(env, runCtx, now, batch);
+      if (publishing) {
+        stage = "publish";
+        batch.stateChanged = true;
+        await publish(env, runCtx, now, batch);
+      }
     } finally {
       // Persist the combined state once, including newly ingested candidates after a send failure.
       await persistIngestResults(runCtx, batch);

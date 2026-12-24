@@ -1,12 +1,31 @@
 import type { Candidate, CandidateKind, EditorialVerdict, OutputIssue } from "./curation";
 import { inspectEditorialVerdict, inspectRankedIds } from "./curation";
 
+export type SummaryRejection = "cjk" | "empty" | "no_content";
+
 export type SummaryResult = {
   bullets: string;
   finishReason: string | undefined;
-  rejectedReason?: "cjk" | "empty";
+  rejectedReason?: SummaryRejection;
   mixedScript?: string[];
 };
+
+// Neurons per million input / output tokens:
+// https://developers.cloudflare.com/workers-ai/platform/pricing/ (2026-12-24).
+const NEURON_RATES: Record<string, [number, number]> = {
+  "@cf/zai-org/glm-4.7-flash": [5_500, 36_400],
+  "@cf/qwen/qwen3.8-27b": [40_909, 290_909],
+  "@cf/google/gemma-4-26b-a4b-it": [9_091, 27_273],
+};
+
+/** Cost of one call by its token usage; `fallback` when the model or the usage is unknown. */
+function callNeurons(model: string, result: any, fallback: number): number {
+  const rates = NEURON_RATES[model];
+  const input = result?.usage?.prompt_tokens;
+  const output = result?.usage?.completion_tokens;
+  if (!rates || !Number.isFinite(input) || !Number.isFinite(output)) return fallback;
+  return (input * rates[0] + output * rates[1]) / 1_000_000;
+}
 
 const GATE_SCORE_SCHEMA = { type: "integer", minimum: 1, maximum: 5 };
 const GATE_RESPONSE_FORMAT = {
@@ -55,7 +74,7 @@ function clippedBody(body: string, max: number): string {
 export async function editorialGateDetailed(
   post: { title: string | undefined; body: string; source: string; kind: CandidateKind },
   opts: { ai: Ai; model: string; prompt: string; maxBodyChars: number },
-): Promise<{ verdict: EditorialVerdict | null; rawOutput: string; issue?: OutputIssue; finishReason?: string }> {
+): Promise<{ verdict: EditorialVerdict | null; rawOutput: string; neurons: number; issue?: OutputIssue; finishReason?: string }> {
   const text = [
     `Kind: ${post.kind}`,
     `Source: ${post.source}`,
@@ -75,14 +94,14 @@ export async function editorialGateDetailed(
   const rawOutput = extractContent(result);
   const parsed = inspectEditorialVerdict(rawOutput);
   const issue = completionIssue(result) ?? parsed.issue;
-  return { verdict: issue ? null : parsed.value, rawOutput, issue, finishReason: result?.choices?.[0]?.finish_reason };
+  return { verdict: issue ? null : parsed.value, rawOutput, neurons: callNeurons(opts.model, result, 20), issue, finishReason: result?.choices?.[0]?.finish_reason };
 }
 
 export async function rankCandidatesDetailed(
   candidates: Candidate[],
-  opts: { ai: Ai; model: string; prompt: string; maxItems: number; recentTopics?: string[] },
-): Promise<{ ids: string[] | null; rawOutput: string; issue?: OutputIssue; finishReason?: string }> {
-  if (candidates.length === 0) return { ids: [], rawOutput: '{"ids":[]}' };
+  opts: { ai: Ai; model: string; prompt: string; maxItems: number; recent?: Array<{ title?: string; topic: string }> },
+): Promise<{ ids: string[] | null; rawOutput: string; neurons: number; issue?: OutputIssue; finishReason?: string }> {
+  if (candidates.length === 0) return { ids: [], rawOutput: '{"ids":[]}', neurons: 0 };
   const aliases = new Map(candidates.map((candidate, index) => [`c${index + 1}`, candidate.id]));
   const compact = candidates.map((candidate, index) => ({
     id: `c${index + 1}`,
@@ -101,7 +120,7 @@ export async function rankCandidatesDetailed(
   }));
   const text = [
     `Maximum: ${opts.maxItems}`,
-    `Recently published topics: ${JSON.stringify(opts.recentTopics ?? [])}`,
+    `Recently published: ${JSON.stringify((opts.recent ?? []).map(({ title, topic }) => title ? `${title} (${topic})` : topic))}`,
     `Candidates: ${JSON.stringify(compact)}`,
   ].join("\n");
   const result: any = await opts.ai.run(opts.model, {
@@ -137,7 +156,7 @@ export async function rankCandidatesDetailed(
   const issue = completionIssue(result) ?? parsed.issue;
   const rankedAliases = issue ? null : parsed.value;
   const ids = rankedAliases?.map((alias) => aliases.get(alias)!) ?? rankedAliases;
-  return { ids, rawOutput, issue, finishReason: result?.choices?.[0]?.finish_reason };
+  return { ids, rawOutput, neurons: callNeurons(opts.model, result, 250), issue, finishReason: result?.choices?.[0]?.finish_reason };
 }
 
 function hasTooManyCJK(text: string, threshold = 2): boolean {
@@ -186,15 +205,34 @@ function normalizeBullets(text: string): string {
   }).join("\n");
 }
 
+/** Marker the summary prompt asks for when the input has no article text. */
+export const NO_CONTENT = "NO_CONTENT";
+
+// The model talking to the editor instead of describing the article.
+const NO_CONTENT_REPLY = [
+  /\bNO_CONTENT\b/,
+  /(?:предоставь(?:те)?|пришлите)\s+(?:\S+\s+){0,3}(?:текст|содержани|содержимо|материал|стать)/i,
+  /(?:^|[^\p{L}])(?:вы|ты)\s+предоставил/iu,
+  /входн\S+\s+(?:текст|материал)\S*\s+(?:не\s+)?(?:содерж|включа|состо)/i,
+  /не\s+(?:могу|смогу)\s+(?:составить|подготовить|написать|сделать|сформировать|создать)/i,
+  /(?:вашим|твоим|вашими|твоими)\s+(?:\S+\s+)?инструкци/i,
+  /\b(?:please provide the|you(?: have)? provided only|I (?:cannot|can't|am unable to) (?:create|write|summari[sz]e))\b/i,
+];
+
+export function isNoContentReply(text: string): boolean {
+  return NO_CONTENT_REPLY.some((pattern) => pattern.test(text));
+}
+
 export function sanitizeBullets(
   raw: string,
   opts: { cjkThreshold?: number } = {},
-): { bullets: string; rejectedReason?: "cjk" | "empty" } {
+): { bullets: string; rejectedReason?: SummaryRejection } {
   const trimmed = raw.trim();
   if (!trimmed) return { bullets: "", rejectedReason: "empty" };
   if (hasTooManyCJK(trimmed, opts.cjkThreshold ?? 2)) {
     return { bullets: "", rejectedReason: "cjk" };
   }
+  if (isNoContentReply(trimmed)) return { bullets: "", rejectedReason: "no_content" };
   const cleaned = normalizeBullets(stripMarkdown(trimmed));
   if (!cleaned) return { bullets: "", rejectedReason: "empty" };
   return { bullets: cleaned };
@@ -210,9 +248,9 @@ export async function summarizePostDetailed(
     tailSize: number;
     cjkThreshold?: number;
   },
-): Promise<SummaryResult & { rawOutput: string }> {
+): Promise<SummaryResult & { rawOutput: string; neurons: number }> {
   const { ai, model, prompt, maxBodyTotal, tailSize, cjkThreshold } = opts;
-  if (!ai) return { bullets: "", finishReason: undefined, rawOutput: "" };
+  if (!ai) return { bullets: "", finishReason: undefined, rawOutput: "", neurons: 0 };
   if (!post.body) throw new Error(`Post '${post.title}' has no body`);
 
   let bodyText: string;
@@ -243,5 +281,6 @@ export async function summarizePostDetailed(
     rejectedReason,
     mixedScript: mixed.length ? mixed : undefined,
     rawOutput,
+    neurons: callNeurons(model, result, 40),
   };
 }

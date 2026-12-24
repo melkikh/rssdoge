@@ -4,7 +4,7 @@
 // (`message_reaction_count`) to the bot as a channel administrator, through
 // the webhook POST /telegram/webhook. One KV key per message,
 // `feedback:<message_id>`, holds the published articles and the latest totals.
-// Editions may hold two articles in one message; a reaction then applies to
+// An edition may hold several articles in one message; a reaction then applies to
 // the whole message.
 
 import type { Candidate, EditorialVerdict } from "./curation";

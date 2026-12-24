@@ -20,5 +20,6 @@ services = [
 [ai]
 binding = "AI"
 
+# Every hour: ingest. Editions: weekdays at 08, 12 and 16 UTC (publishHoursUTC in src/config.ts).
 [triggers]
-crons = ["0 8,12,16 * * mon-fri"]
+crons = ["0 * * * *"]

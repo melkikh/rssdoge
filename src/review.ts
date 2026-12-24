@@ -1,5 +1,6 @@
 import { canonicalCandidateId, type CurationState } from "./curation";
 import type { JournalEntry } from "./journal";
+import { hash36 } from "./links";
 
 export const REVIEW_SECTIONS = {
   S1: "Последний сбор",
@@ -11,11 +12,7 @@ export const REVIEW_SECTIONS = {
 } as const;
 
 function shortId(prefix: string, key: string): string {
-  let hash = 0x811c9dc5;
-  for (const char of key) {
-    hash = Math.imul(hash ^ char.codePointAt(0)!, 0x01000193);
-  }
-  return `${prefix}-${(hash >>> 0).toString(36).toUpperCase().padStart(7, "0")}`;
+  return `${prefix}-${hash36(key).toUpperCase().padStart(7, "0")}`;
 }
 
 export function articleReviewId(link: string): string {

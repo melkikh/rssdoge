@@ -25,6 +25,28 @@ describe("sanitizeBullets", () => {
   });
 });
 
+describe("replies without content", () => {
+  it.each([
+    "- Извините, но вы предоставили только метаданные (заголовок, тип контента и ссылку), но не сам текст статьи. Пожалуйста, пришлите текст материала, чтобы я мог составить дайджест согласно вашим инструкциям.",
+    "- Поскольку входной текст содержит только заголовок, тип контента и метаданные без самого содержания статьи, я не могу составить дайджест, соответствующий вашим строгим инструкциям по работе с источником.\n- Пожалуйста, предоставьте текст статьи или её подробное описание.",
+    "NO_CONTENT",
+    "- NO_CONTENT",
+    "I cannot summarize this article because the text is missing.",
+  ])("never become bullets: %s", (raw) => {
+    expect(sanitizeBullets(raw)).toEqual({ bullets: "", rejectedReason: "no_content" });
+  });
+
+  it.each([
+    "- Для обхода проверки достаточно изменить только заголовок Host: прокси доверяет ему без сверки.",
+    "- Утекают только метаданные писем, сами тексты зашифрованы.",
+    "- Входные данные содержат сериализованный объект, который парсер разворачивает без проверки типа.",
+    "- Модель не может отличить инструкции пользователя от текста страницы.",
+    "- Авторы пришли к материалам утечки через открытый бакет.",
+  ])("do not swallow normal bullets: %s", (raw) => {
+    expect(sanitizeBullets(raw)).toEqual({ bullets: raw });
+  });
+});
+
 describe("mixedScriptTokens", () => {
   it("flags a stray Latin letter inside a Cyrillic word", () => {
     expect(mixedScriptTokens("- состtированные возмущения")).toEqual(["состtированные"]);
@@ -95,7 +117,7 @@ describe("editorial AI boundaries", () => {
   it("maps short ranking aliases and fails closed on an invalid id", async () => {
     const candidate: Candidate = {
       id: "known", title: "Test", link: "https://e.test", source: "test", kind: "story",
-      tier: "core", publishedAt: "2026-09-27T00:00:00.000Z",
+      publishedAt: "2026-09-27T00:00:00.000Z",
       discoveredAt: "2026-09-27T00:00:00.000Z", body: "body",
       verdict: { decision: "keep", interest: 5, novelty: 4, practical: 4, evidence: 4, topic: "x", reason: "y" },
       summaryAttempts: 0,

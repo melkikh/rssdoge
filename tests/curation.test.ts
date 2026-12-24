@@ -7,7 +7,10 @@ import {
   parseEditorialVerdict,
   parseRankedIds,
   passesQualityFloor,
+  dropPublishedStories,
+  isSameStory,
   pruneCurationState,
+  storyCves,
   recordSummaryFailures,
   removePublished,
   type Candidate,
@@ -31,7 +34,6 @@ function candidate(id: string, overrides: Partial<Candidate> = {}): Candidate {
     link: `https://example.com/${id}`,
     source: "source",
     kind: "story",
-    tier: "core",
     publishedAt: "2026-09-26T10:00:00.000Z",
     discoveredAt: "2026-09-27T10:00:00.000Z",
     body: "body",
@@ -80,19 +82,20 @@ describe("curation pool", () => {
     expect(state.sourceStats.source.published).toBe(1);
   });
 
-  it("expires stories after 3 days, papers after 9, and publication history after 14", () => {
-    const now = new Date("2026-09-30T00:00:00Z");
+  it("keeps candidates over a weekend and publication history for 45 days", () => {
+    const now = new Date("2026-09-28T16:00:00Z");
+    const published = (id: string, publishedAt: string) => ({ id, source: "s", topic: "t", kind: "story" as const, publishedAt });
     const state = {
       ...emptyCurationState(),
       candidates: [
-        candidate("old-story", { discoveredAt: "2026-09-20T00:00:00Z" }),
-        candidate("paper", { kind: "paper", discoveredAt: "2026-09-25T00:00:00Z" }),
+        candidate("old", { discoveredAt: "2026-09-20T00:00:00Z" }),
+        candidate("thursday", { discoveredAt: "2026-09-24T20:00:00Z" }),
       ],
-      published: [{ id: "ancient", source: "s", topic: "t", kind: "story" as const, publishedAt: "2026-08-01T00:00:00Z" }],
+      published: [published("ancient", "2026-08-01T00:00:00Z"), published("recent", "2026-08-20T00:00:00Z")],
     };
     const pruned = pruneCurationState(state, now);
-    expect(pruned.candidates.map((item) => item.id)).toEqual(["paper"]);
-    expect(pruned.published).toEqual([]);
+    expect(pruned.candidates.map((item) => item.id)).toEqual(["thursday"]);
+    expect(pruned.published.map((item) => item.id)).toEqual(["recent"]);
   });
 
   it("drops a candidate after two failed summaries", () => {
@@ -112,6 +115,42 @@ describe("curation pool", () => {
       ],
     };
     expect(buildShortlist(state, 10).map((item) => item.id)).toEqual(["a", "b", "paper"]);
+  });
+});
+
+describe("repeated stories", () => {
+  const now = new Date("2026-12-24T08:00:00Z");
+
+  it("recognizes one vulnerability under different headlines and links", () => {
+    const first = candidate("a", { title: 'CVE-2026-145930 "Dirty Wrap": Linux privilege escalation' });
+    const second = candidate("b", {
+      title: "An 8-year-old Linux kernel flaw gives attackers root access",
+      body: "Dirty Wrap (CVE-2026-145930) is ... Patches for CVE-2026-145930 are out.",
+    });
+    const shortlist = buildShortlist({ ...emptyCurationState(), candidates: [first, second] }, 10);
+    expect(shortlist).toHaveLength(1);
+    const state = removePublished({ ...emptyCurationState(), candidates: [first, second] }, [first], now);
+    expect(state.published[0]).toMatchObject({ title: first.title, cves: ["CVE-2026-145930"] });
+    const result = dropPublishedStories(state, now);
+    expect(result.duplicates.map((item) => item.id)).toEqual(["b"]);
+    expect(result.state.candidates).toEqual([]);
+  });
+
+  it("does not match articles by an old CVE, a passing mention or a round-up", () => {
+    expect(storyCves("Detecting exploitation", "CVE-2021-44228 and again CVE-2021-44228", 2026)).toEqual([]);
+    expect(storyCves("Detecting exploitation", "as in CVE-2026-10000", 2026)).toEqual([]);
+    expect(storyCves("Monthly review", ["CVE-2026-10001", "CVE-2026-10002", "CVE-2026-10003"].map((cve) => `${cve} ${cve}`).join(" "), 2026)).toEqual([]);
+  });
+
+  it("matches a repost by its title but keeps parts of a series and short titles", () => {
+    expect(isSameStory({ title: "Escaping the Lean web editor's sandbox" }, { title: "Escaping the Lean Web Editor Sandbox" })).toBe(true);
+    expect(isSameStory({ title: "Glucose in the Air: Breaking CGMs Over Bluetooth" }, { title: "Glucose in the Air: Introduction to CGM Security" })).toBe(false);
+    expect(isSameStory({ title: "Oracle24Shell" }, { title: "Oracle24Shell" })).toBe(false);
+  });
+
+  it("never shortlists a candidate without article text", () => {
+    const state = { ...emptyCurationState(), candidates: [candidate("stub", { body: "Article URL: ... Points: 120" }), candidate("full", { body: "x".repeat(600) })] };
+    expect(buildShortlist(state, 10, 500).map((item) => item.id)).toEqual(["full"]);
   });
 });
 

@@ -3,15 +3,10 @@ import { Router, error, json, type IRequest } from "itty-router";
 import config, { type AppConfig, type Env } from "./config";
 import { editorialGateDetailed } from "./ai";
 import { buildShortlist, passesQualityFloor, pruneCurationState } from "./curation";
-import { fetchFeed } from "./feed";
-import {
-  enrichPostBody,
-  getFeedConfig,
-  primaryCategoryWeight,
-  type EnrichBudget,
-} from "./enrich";
+import { fetchFeed, getFeedConfig } from "./feed";
+import { readPage } from "./page";
 import { KV } from "./kv";
-import { runScheduled } from "./run";
+import { isPublishSlot, postKind, runScheduled } from "./run";
 import { buildTagStatuses, publicCandidate, renderStatusHtml } from "./status";
 import { sortDate } from "./utils";
 import { ErrorTracker, flushErrors, sendNotification } from "./alerts";
@@ -43,10 +38,8 @@ async function versionHandler(_request: IRequest, env: Env) {
 async function indexHandler(request: IRequest, env: Env, ctx: Ctx) {
   const now = new Date();
   let journalUnavailable = false;
-  const [stats, ages, seen, neuronsToday, storedCuration, journal] = await Promise.all([
+  const [stats, neuronsToday, storedCuration, journal] = await Promise.all([
     ctx.kv.getStats(),
-    ctx.kv.getAll(),
-    ctx.kv.getSeen(),
     ctx.kv.getNeuronEstimate(),
     ctx.kv.getCurationState(),
     ctx.kv.getJournal(now).catch((err) => {
@@ -56,7 +49,7 @@ async function indexHandler(request: IRequest, env: Env, ctx: Ctx) {
     }),
   ]);
   const curation = pruneCurationState(storedCuration, now);
-  const tags = buildTagStatuses(ctx.config, stats, ages, seen);
+  const tags = buildTagStatuses(ctx.config, stats, curation.sourceStats, now);
   const pools = {
     stories: curation.candidates.filter((candidate) => candidate.kind !== "paper").length,
     papers: curation.candidates.filter((candidate) => candidate.kind === "paper").length,
@@ -124,7 +117,7 @@ async function reviewHandler(request: IRequest, env: Env, ctx: Ctx) {
         papers: state.candidates.filter((candidate) => candidate.kind === "paper").length,
       },
       candidates: ref === "S3" ? state.candidates.map(publicCandidate) : undefined,
-      current_shortlist: buildShortlist(state, ctx.config.shortlistSize).map(publicCandidate),
+      current_shortlist: buildShortlist(state, ctx.config.shortlistSize, ctx.config.minReadableChars).map(publicCandidate),
     },
     editorial: {
       models: { gate: ctx.config.gateModel, rank: ctx.config.rankModel, summary: ctx.config.summaryModel },
@@ -210,7 +203,7 @@ async function feedbackHandler(request: IRequest, _env: Env, ctx: Ctx) {
   const messages = await ctx.kv.listFeedback(limit);
   return json({
     captured_at: new Date().toISOString(),
-    note: "Channel reactions are anonymous totals; a message with two articles gets one set of reactions.",
+    note: "Channel reactions are anonymous totals; a message with several articles gets one set of reactions.",
     messages,
   }, { headers: { "cache-control": "no-store" } });
 }
@@ -231,49 +224,42 @@ async function debugTagHandler(request: IRequest, env: Env, ctx: Ctx) {
   const url = new URL(request.url);
   const limit = Math.min(Math.max(parseInt(url.searchParams.get("limit") || "3", 10) || 3, 1), 10);
   const gateModel = url.searchParams.get("model") ?? ctx.config.gateModel;
-  const ages = await ctx.kv.getAll();
+  const now = new Date();
   const sinceParam = url.searchParams.get("since");
   const since = sinceParam
     ? new Date(sinceParam)
-    : feed.dedup === "link"
-      ? new Date(0)
-      : new Date(ages[tag] ?? 0);
+    : new Date(now.getTime() - (feed.lookbackDays ?? ctx.config.maxLookbackDays) * 86_400_000);
+  if (Number.isNaN(since.getTime())) return json({ error: "invalid since" }, { status: 400 });
 
   let posts;
   try {
-    posts = await fetchFeed(feed.url, {
-      since,
+    posts = await fetchFeed(feed, {
       tag,
-      maxBodyTotal: feed.maxBodyTotal ?? ctx.config.maxBodyTotal,
+      now,
+      since,
+      maxBodyTotal: ctx.config.maxBodyTotal,
       timeoutMs: ctx.config.feedTimeoutMs,
       captureRaw: true,
     });
   } catch (err) {
     return json({ error: String(err), tag, feed_url: feed.url }, { status: 502 });
   }
-  posts.sort(sortDate);
-  const enrichBudget: EnrichBudget = { remaining: 2, spent: 0 };
+  const recent = posts.filter((post) => post.undated || post.date >= since).sort(sortDate);
   const results = [];
-  for (const post of posts.slice(0, limit)) {
-    const categoryWeight = feed.categoryPriority
-      ? primaryCategoryWeight(post.categories?.[0], feed.categoryPriority)
-      : null;
-    const categoryDropped = categoryWeight !== null
-      && categoryWeight < (feed.categoryPriorityThreshold ?? 0);
+  for (const post of recent.slice(0, limit)) {
+    const kind = postKind(post.link, feed.kind);
     let body = post.body;
-    let enrich = null;
-    if (feed.enrichBody) {
-      enrich = await enrichPostBody(post.link, feed, env, {
-        timeoutMs: ctx.config.feedTimeoutMs,
-        budget: enrichBudget,
-      });
-      if (enrich.success) body = enrich.body;
+    let page = null;
+    if (post.retold || body.length < ctx.config.fullTextChars) {
+      const result = await readPage(post.link, env.AI, { timeoutMs: ctx.config.feedTimeoutMs, minChars: ctx.config.minReadableChars });
+      if (result.ok) body = result.text;
+      page = result.ok ? { ok: true } : result;
     }
     let gate = null;
-    if (!categoryDropped && post.title && body.length >= ctx.config.minBodyChars) {
+    if (post.title && body.length >= ctx.config.minReadableChars) {
       try {
         gate = await editorialGateDetailed(
-          { title: post.title, body, source: tag, kind: feed.kind },
+          { title: post.title, body, source: tag, kind },
           {
             ai: env.AI,
             model: gateModel,
@@ -288,17 +274,14 @@ async function debugTagHandler(request: IRequest, env: Env, ctx: Ctx) {
     results.push({
       title: post.title,
       link: post.link,
-      date: post.date.toISOString(),
-      kind: feed.kind,
-      tier: feed.tier,
-      categories: post.categories ?? null,
-      category_weight: categoryWeight,
-      category_dropped: categoryDropped,
+      date: post.undated ? null : post.date.toISOString(),
+      kind,
+      rss_chars: post.body.length,
+      page,
       body: bodyPreview(body),
       feed_raw: post.feedRaw ?? null,
-      enrich,
       gate,
-      would_pool: !!gate?.verdict && passesQualityFloor(feed.kind, gate.verdict),
+      would_pool: !!gate?.verdict && passesQualityFloor(kind, gate.verdict),
     });
   }
 
@@ -307,8 +290,8 @@ async function debugTagHandler(request: IRequest, env: Env, ctx: Ctx) {
     feed_url: feed.url,
     since: since.toISOString(),
     model: gateModel,
+    recent: recent.length,
     posts: results,
-    enrich_spent: enrichBudget.spent,
     dry_run: true,
   });
 }
@@ -342,6 +325,7 @@ export default {
   },
   async scheduled(event: ScheduledController, env: Env, context: ExecutionContext) {
     const ctx = context as Ctx;
+    const now = new Date(event.scheduledTime);
     ctx.config = config(env);
     ctx.kv = new KV({ kv: env.RSSDOGE });
     ctx.errors = new ErrorTracker();
@@ -351,7 +335,7 @@ export default {
       ctx.errors.capture({ message: "scheduled() failed", cause: err, stage: "run", code: "uncaught" });
       throw err;
     } finally {
-      await flushErrors(ctx.errors, ctx.kv, env, new Date(event.scheduledTime), { scheduled: true });
+      await flushErrors(ctx.errors, ctx.kv, env, now, { scheduled: true, publishing: isPublishSlot(now, ctx.config.publishHoursUTC) });
     }
   },
 };

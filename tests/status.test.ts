@@ -33,11 +33,14 @@ describe("public decision page", () => {
     expect(filtered).toContain("Model was empty");
   });
 
-  it("does not treat an old article or the date cursor as a failed fetch", () => {
-    const c = { ...config(env), feeds: { blog: "https://example.com/rss" } };
-    const stats = { lastRunAt: new Date().toISOString(), today: { date: "2026-10-02", runs: 1 }, feeds: { blog: { lastRunAt: new Date().toISOString(), lastPostAt: "2020-01-01T00:00:00Z" } } };
-    expect(buildTagStatuses(c, stats, {}, {})[0].freshness).toBe("fresh");
-    expect(buildTagStatuses(c, null, { blog: now.toISOString() }, {})[0].last_post_at).toBeNull();
+  it("shows per-source results and flags a feed that has been silent for months", () => {
+    const c = { ...config(env), feeds: { blog: "https://example.com/rss", moved: "https://example.com/old" } };
+    const run = { lastRunAt: now.toISOString() };
+    const stats = { ...run, today: { date: "2026-10-02", runs: 1 }, feeds: { blog: { ...run, lastPostAt: "2026-09-20T00:00:00Z" }, moved: { ...run, lastPostAt: "2026-04-23T00:00:00Z" } } };
+    const tags = buildTagStatuses(c, stats, { blog: { fetched: 7, evaluated: 6, kept: 3, dropped: 3, invalid: 0, published: 2 } }, now);
+    expect(tags.find((tag) => tag.tag === "blog")).toMatchObject({ received: 7, kept: 3, published: 2, silent_days: null });
+    expect(tags.find((tag) => tag.tag === "moved")).toMatchObject({ received: 0, silent_days: 162 });
+    expect(renderStatusHtml(env, c, stats, tags, 0, pools, { journal: [], candidates: [], unavailable: false, view: "", source: "" }, now)).toContain("молчит 162 дн.");
   });
 
   it("shows source, article, and labelled scores without disclosure controls", () => {
@@ -55,30 +58,16 @@ describe("public decision page", () => {
     expect(html).not.toContain("ожидает пятничного отбора");
   });
 
-  it("hides arXiv by default and filters both current candidates and past decisions", () => {
+  it("shows all sources by default and filters by one", () => {
     const journal = new DecisionJournal(now);
     journal.add({ stage: "gate", outcome: "rejected", source: "doyensec", title: "Rejected blog", link: "https://example.com/rejected", reason: "No evidence" });
-    journal.add({ stage: "gate", outcome: "error", source: "arxiv_cscr", title: "Failed paper", link: "https://example.com/failed", reason: "Invalid JSON" });
-    const activity = { journal: journal.entries, candidates: [
-      candidate("philvenables", "Waiting blog", "https://example.com/blog"),
-      candidate("arxiv_cscr", "Waiting paper", "https://example.com/paper"),
-    ] };
-    const defaults = render(activity);
-    expect(defaults).toContain("Waiting blog");
-    expect(defaults).toContain("Rejected blog");
-    expect(defaults).not.toContain("Waiting paper");
-    expect(defaults).not.toContain("Failed paper");
-    const papers = render({ ...activity, source: "arxiv" });
-    expect(papers).toContain("Waiting paper");
-    expect(papers).toContain("Failed paper");
-    expect(papers).not.toContain("Waiting blog");
-    expect(papers).not.toContain("Rejected blog");
-    const blogs = render({ ...activity, source: "philvenables" });
-    expect(blogs).toContain("Waiting blog");
-    expect(blogs).not.toContain("Rejected blog");
-    const all = render({ ...activity, source: "all" });
-    expect(all).toContain("Waiting paper");
+    const activity = { journal: journal.entries, candidates: [candidate("philvenables", "Waiting blog", "https://example.com/blog")] };
+    const all = render(activity);
+    expect(all).toContain("Waiting blog");
     expect(all).toContain("Rejected blog");
+    const one = render({ ...activity, source: "philvenables" });
+    expect(one).toContain("Waiting blog");
+    expect(one).not.toContain("Rejected blog");
   });
 
   it("shows the last article decision once, retains scores, and does not call old candidates waiting", () => {

@@ -1,5 +1,4 @@
 export type CandidateKind = "story" | "paper" | "analysis";
-export type SourceTier = "core" | "scout" | "discovery";
 
 export type EditorialVerdict = {
   decision: "keep" | "drop";
@@ -15,10 +14,8 @@ export type Candidate = {
   id: string;
   title: string;
   link: string;
-  displayLink?: string;
   source: string;
   kind: CandidateKind;
-  tier: SourceTier;
   publishedAt: string;
   discoveredAt: string;
   body: string;
@@ -28,6 +25,9 @@ export type Candidate = {
 
 export type PublishedCandidate = {
   id: string;
+  /** Absent in records made before 2026-12-24. */
+  title?: string;
+  cves?: string[];
   source: string;
   topic: string;
   kind: CandidateKind;
@@ -216,6 +216,11 @@ export function addCandidates(state: CurationState, incoming: Candidate[]): Cura
 }
 
 const DAY_MS = 86_400_000;
+/** Covers a weekend: a candidate found on Thursday evening still competes on Monday. */
+export const CANDIDATE_DAYS = 5;
+export const PUBLISHED_DAYS = 45;
+/** Reports about one event usually appear within this period. */
+export const STORY_DAYS = 14;
 
 export function prepareBodyExcerpt(body: string, max: number, tailSize: number): string {
   if (body.length <= max) return body;
@@ -229,11 +234,11 @@ export function pruneCurationState(state: CurationState, now: Date): CurationSta
     ...state,
     candidates: state.candidates.filter((candidate) => {
       const age = time - new Date(candidate.discoveredAt).getTime();
-      return Number.isFinite(age) && age <= (candidate.kind === "paper" ? 9 : 3) * DAY_MS;
+      return Number.isFinite(age) && age <= CANDIDATE_DAYS * DAY_MS;
     }),
     published: state.published.filter((item) => {
       const age = time - new Date(item.publishedAt).getTime();
-      return Number.isFinite(age) && age <= 14 * DAY_MS;
+      return Number.isFinite(age) && age <= PUBLISHED_DAYS * DAY_MS;
     }),
   };
 }
@@ -243,11 +248,57 @@ function candidateScore(candidate: Candidate): number {
   return v.interest * 3 + v.novelty * 3 + v.practical * 2 + v.evidence;
 }
 
+type Story = { title?: string; cves?: string[] };
+
+/** CVEs the article is about: named in the title, or one or two recent ones repeated in the text. */
+export function storyCves(title: string, body: string, year = new Date().getUTCFullYear()): string[] {
+  const find = (text: string) => (text.match(/CVE-\d{4}-\d{4,7}/gi) ?? []).map((cve) => cve.toUpperCase());
+  const named = [...new Set(find(title))];
+  if (named.length) return named;
+  const counts = new Map<string, number>();
+  for (const cve of find(body)) counts.set(cve, (counts.get(cve) ?? 0) + 1);
+  const repeated = [...counts].filter(([cve, count]) => count >= 2 && Number(cve.slice(4, 8)) >= year - 1).map(([cve]) => cve);
+  return repeated.length <= 2 ? repeated : [];
+}
+
+function titleWords(title = ""): Set<string> {
+  return new Set((title.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((word) => word.length > 2));
+}
+
+export function isSameStory(a: Story, b: Story): boolean {
+  if (a.cves?.some((cve) => b.cves?.includes(cve))) return true;
+  const [left, right] = [titleWords(a.title), titleWords(b.title)];
+  if (Math.min(left.size, right.size) < 4) return false;
+  const common = [...left].filter((word) => right.has(word)).length;
+  return common / (left.size + right.size - common) >= 0.6;
+}
+
+function candidateStory(candidate: Candidate): Story {
+  return { title: candidate.title, cves: storyCves(candidate.title, candidate.body) };
+}
+
+export function recentlyPublished(state: CurationState, now: Date): PublishedCandidate[] {
+  return state.published.filter((item) => now.getTime() - Date.parse(item.publishedAt) <= STORY_DAYS * DAY_MS);
+}
+
+/** Removes candidates that retell a story the channel already had. */
+export function dropPublishedStories(state: CurationState, now: Date): { state: CurationState; duplicates: Candidate[] } {
+  const published = recentlyPublished(state, now);
+  const duplicates = state.candidates.filter((candidate) => {
+    const story = candidateStory(candidate);
+    return published.some((item) => isSameStory(story, item));
+  });
+  const ids = new Set(duplicates.map((candidate) => candidate.id));
+  return { state: { ...state, candidates: state.candidates.filter((candidate) => !ids.has(candidate.id)) }, duplicates };
+}
+
 export function buildShortlist(
   state: CurationState,
   limit: number,
+  minBodyChars = 0,
 ): Candidate[] {
-  const eligible = [...state.candidates]
+  const eligible = state.candidates
+    .filter((candidate) => candidate.body.length >= minBodyChars)
     .sort((a, b) => candidateScore(b) - candidateScore(a)
       || new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime()
       || a.id.localeCompare(b.id));
@@ -255,10 +306,14 @@ export function buildShortlist(
   const sourceCount = new Map<string, number>();
   const topicCount = new Map<string, number>();
   const result: Candidate[] = [];
+  const stories: Story[] = [];
   for (const candidate of eligible) {
     const topic = candidate.verdict.topic.toLocaleLowerCase();
     if ((sourceCount.get(candidate.source) ?? 0) >= 2) continue;
     if ((topicCount.get(topic) ?? 0) >= 2) continue;
+    const story = candidateStory(candidate);
+    if (stories.some((other) => isSameStory(story, other))) continue;
+    stories.push(story);
     result.push(candidate);
     sourceCount.set(candidate.source, (sourceCount.get(candidate.source) ?? 0) + 1);
     topicCount.set(topic, (topicCount.get(topic) ?? 0) + 1);
@@ -301,6 +356,7 @@ export function removePublished(
       ...state.published,
       ...candidates.map((candidate) => ({
         id: candidate.id,
+        ...candidateStory(candidate),
         source: candidate.source,
         topic: candidate.verdict.topic,
         kind: candidate.kind,

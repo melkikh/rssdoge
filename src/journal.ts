@@ -1,7 +1,7 @@
 import type { EditorialVerdict } from "./curation";
 
 export const JOURNAL_DAYS = 14;
-export const JOURNAL_LIMIT = 200;
+export const JOURNAL_LIMIT = 800;
 
 export type Decision = {
   stage: "fetch" | "enrich" | "gate" | "rank" | "summary" | "send" | "storage" | "ingest" | "publish" | "pool";
