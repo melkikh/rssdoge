@@ -65,7 +65,7 @@ describe("scheduled decision journal", () => {
       put: vi.fn(async (key: string, value: string) => { data.set(key, value); }),
     };
     const kv = new KV({ kv: store as any });
-    const config = { ...appConfig({ ENVIRONMENT: "production" } as any), feedGroups: 1, feeds };
+    const config = { ...appConfig({ ENVIRONMENT: "production" } as any), gateModel: "gate", feedGroups: 1, feeds };
     const ctx = { config, kv, errors: { capture: vi.fn() } } as any;
     const event = { scheduledTime: now.getTime() } as ScheduledController;
     return { ctx, kv, event, store };

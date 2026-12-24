@@ -114,6 +114,16 @@ describe("editorial AI boundaries", () => {
     expect(result.issue?.code).toBe(code);
   });
 
+  it("tells the gate when the article was shortened by us", async () => {
+    const run = vi.fn(async (_model: string, _input: any) => ({ response: "{}" }));
+    const gate = (body: string) => editorialGateDetailed({ title: "T", body, source: "s", kind: "story" }, { ai: { run } as any, model: "m", prompt: "p", maxBodyChars: 1000 });
+    await gate("a".repeat(1000));
+    await gate("a".repeat(1001));
+    const texts = run.mock.calls.map(([, input]) => input.messages[1].content as string);
+    expect(texts[0]).toContain("Text: full");
+    expect(texts[1]).toContain("Text: excerpt");
+  });
+
   it("maps short ranking aliases and fails closed on an invalid id", async () => {
     const candidate: Candidate = {
       id: "known", title: "Test", link: "https://e.test", source: "test", kind: "story",

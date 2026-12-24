@@ -8,7 +8,7 @@ describe("config feeds", () => {
   const c = config(env);
 
   it("uses a model specialized for each editorial stage", () => {
-    expect(c.gateModel).toBe("@cf/zai-org/glm-4.7-flash");
+    expect(c.gateModel).toBe("@cf/google/gemma-4-26b-a4b-it");
     expect(c.rankModel).toBe("@cf/qwen/qwen3.8-27b");
     expect(c.summaryModel).toBe("@cf/google/gemma-4-26b-a4b-it");
   });

@@ -84,7 +84,7 @@ describe("read-only review endpoint", () => {
     const data = await response.json() as any;
     expect(data.candidate.body).toBe(candidate.body);
     expect(data.history).toHaveLength(2);
-    expect(data.editorial.models.gate).toBe("@cf/zai-org/glm-4.7-flash");
+    expect(data.editorial.models.gate).toBe("@cf/google/gemma-4-26b-a4b-it");
     expect(data.editorial.prompts.gate).toContain("Верни ровно один JSON-объект");
     expect(JSON.stringify(data)).not.toContain("test-secret");
     expect(app.put).not.toHaveBeenCalled();

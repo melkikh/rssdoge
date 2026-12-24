@@ -205,11 +205,11 @@ Two posts about one event with different titles and no common CVE depend on the 
 
 `src/ai.ts` has three model operations:
 
-- gate: GLM 4.7 Flash, a verdict constrained by JSON Schema, up to 300 completion tokens;
+- gate: Gemma 4 26B since 2026-12-24, a verdict constrained by JSON Schema, up to 300 completion tokens;
 - rank: Qwen 3.8 27B (`@cf/qwen/qwen3.8-27b`, since 2026-12-17; Nemotron 3 120B was removed from Workers AI on 2026-11-20, DeepSeek V4.1 Flash and GLM 5.3 are not available on the Workers Free plan), a JSON object with an `ids` array constrained to known candidate aliases, up to 400 tokens;
 - summary: Gemma 4 26B, sanitized Russian bullets, or `NO_CONTENT` when the text has no article.
 
-The models are separate `AppConfig` fields (`gateModel`, `rankModel`, `summaryModel`). Gate is the high-volume cheap filter; rank is the single expensive editorial decision; summary uses the model already proven to produce clean Russian for this corpus.
+The models are separate `AppConfig` fields (`gateModel`, `rankModel`, `summaryModel`). Gate is the high-volume cheap filter, and its verdict is final, so it must be repeatable. GLM 4.7 Flash was not: on 2026-12-24 repeated calls passed the same Project Zero post 3 times of 6 and a Trail of Bits post 3 of 6. Gemma gave 6 of 6 and 0 of 6 with nearly equal scores, and both rejected three marketing posts 5 times of 5; it costs about 16–24 neurons a call against 12. Before changing the gate model, repeat the same posts through `/debug/tag` with `--model`. An article longer than `gateMaxBodyChars` is clipped and marked `Text: excerpt`, otherwise the gate takes the clipping for a defect of the article; rank is the single expensive editorial decision; summary uses the model already proven to produce clean Russian for this corpus.
 
 Gate and rank send `response_format: { type: "json_schema", json_schema: { name, strict: true, schema } }`. Gate requires all verdict fields, integer scores from 1 to 5, and nonempty topic/reason strings. Rank allows an empty selection and constrains the array to known aliases within the edition limit. The former rank model (Nemotron) returned an API error for `uniqueItems`, so uniqueness remains a local validation rule. Empty shortlists skip the model call. Both schemas reject extra fields. Local parsing and validation still fail closed, including on truncated output; a JSON-mode API error never triggers an unconstrained retry. Schema support has been smoke-tested on both configured models; verify compatibility before changing models or using a debug override.
 

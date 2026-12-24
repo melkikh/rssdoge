@@ -90,7 +90,7 @@ const FEEDS_DEVELOPMENT: Record<string, FeedEntry> = {
 export default function config(env: Env): AppConfig {
   const shared = {
     telegramToken: env.TELEGRAM_TOKEN,
-    gateModel: "@cf/zai-org/glm-4.7-flash",
+    gateModel: "@cf/google/gemma-4-26b-a4b-it",
     rankModel: "@cf/qwen/qwen3.8-27b",
     summaryModel: "@cf/google/gemma-4-26b-a4b-it",
     fullTextChars: 1500,

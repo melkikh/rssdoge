@@ -79,6 +79,8 @@ export async function editorialGateDetailed(
     `Kind: ${post.kind}`,
     `Source: ${post.source}`,
     `Title: ${post.title ?? ""}`,
+    // Without this line the model takes our clipping for a defect of the article.
+    post.body.length > opts.maxBodyChars ? "Text: excerpt (the beginning and the end), shortened by the digest; the article itself is complete" : "Text: full",
     "",
     clippedBody(post.body, opts.maxBodyChars),
   ].join("\n");
