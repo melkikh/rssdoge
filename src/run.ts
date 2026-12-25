@@ -93,16 +93,24 @@ async function persistNeurons(ctx: RunContext, delta: number) {
 type FetchedFeed = { tag: string; feed: ResolvedFeed; posts: Post[] };
 
 async function fetchSources(ctx: RunContext, sources: Array<[string, ResolvedFeed]>, now: Date): Promise<FetchedFeed[]> {
-  const results = await Promise.all(sources.map(async ([tag, feed]) => {
+  const load = async ([tag, feed]: [string, ResolvedFeed]): Promise<FetchedFeed> => ({
+    tag,
+    feed,
+    posts: await fetchFeed(feed, {
+      tag,
+      now,
+      since: lookbackFloor(ctx, feed, now),
+      maxBodyTotal: ctx.config.maxBodyTotal,
+      timeoutMs: ctx.config.feedTimeoutMs,
+    }),
+  });
+  const first = await Promise.all(sources.map((source) => load(source).catch(() => null)));
+  // In cron runs Hacker News often times out and answers a moment later, so failed feeds get a second try.
+  const results = await Promise.all(sources.map(async (source, index) => {
+    if (first[index]) return first[index];
+    const [tag] = source;
     try {
-      const posts = await fetchFeed(feed, {
-        tag,
-        now,
-        since: lookbackFloor(ctx, feed, now),
-        maxBodyTotal: ctx.config.maxBodyTotal,
-        timeoutMs: ctx.config.feedTimeoutMs,
-      });
-      return { tag, feed, posts };
+      return await load(source);
     } catch (err) {
       capture(ctx, `Failed to fetch '${tag}' feed`, err, {
         source: tag, stage: "fetch", outcome: "error", code: "fetch_failed", reason: "Не удалось получить или разобрать ленту. Следующая проверка через несколько часов, статьи не теряются.",

@@ -161,6 +161,7 @@ Feed gotchas:
 - `trimFeedXml()` cuts the XML to the first 12 items (newsletter: 3 issues) and 20 KB of HTML per item (newsletter: 100 KB) before parsing. It relies on newest-first feeds, which all current ones are. It keeps CPU low and makes large feeds readable (METR is 6.4 MB); at most 2.5 MB is downloaded.
 - Many blogs date posts at midnight and publish them later that day. This is why novelty is decided by link and not by date.
 - Synacktiv has no dates. Posts of an undated feed are taken as already known on the first run (`selectNewPosts`), later only new links count.
+- A feed that failed is fetched once more after the others. In 7 of 15 cron runs on 2026-12-24/25 Hacker News timed out, while the same request from an HTTP call of the Worker took 1–2 seconds.
 - Algolia ignores a repeated `numericFilters`: all conditions go into one comma-separated parameter.
 - In a tl;dr sec issue the main items are paragraphs that open with a link followed by a line break; sponsors and the rest of the links are skipped. The editor's paragraph is a retelling (`retold`), so the page itself is always read; the paragraph is used only if the page stays unreadable after three attempts.
 - Google moved its security blog to `blog.google/security/rss/`; the old address still answers with old posts.

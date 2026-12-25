@@ -271,6 +271,19 @@ describe("scheduled decision journal", () => {
     expect(env.AI.run).toHaveBeenCalledTimes(2);
   });
 
+  it("tries a failed feed once more before reporting it", async () => {
+    const { ctx, kv } = setup(new Date());
+    vi.mocked(fetchFeed).mockClear();
+    vi.mocked(fetchFeed).mockRejectedValueOnce(new Error("timeout")).mockResolvedValueOnce([post("a", "2026-12-18T00:00:00Z")]);
+    await runScheduled(hour("2026-12-18T09:00:00Z"), gateAI(keep), ctx);
+    expect((await kv.getCurationState()).candidates).toHaveLength(1);
+    expect(ctx.errors.capture).not.toHaveBeenCalled();
+    vi.mocked(fetchFeed).mockRejectedValue(new Error("timeout"));
+    await runScheduled(hour("2026-12-18T10:00:00Z"), gateAI(keep), ctx);
+    expect(fetchFeed).toHaveBeenCalledTimes(4);
+    expect(ctx.errors.capture).toHaveBeenCalledOnce();
+  });
+
   it("evaluates a link once when several sources carry it", async () => {
     const { ctx } = setup(new Date(), { blog: "https://a.example/rss", lobsters: "https://b.example/rss" });
     vi.mocked(fetchFeed).mockImplementation(async (_feed, { tag }) => [
