@@ -9,11 +9,12 @@ function die(msg) {
 }
 
 function parseArgs(argv) {
-  const flags = { json: false, since: null, limit: null, model: null };
+  const flags = { json: false, fallback: false, since: null, limit: null, model: null };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--json") flags.json = true;
+    else if (a === "--fallback") flags.fallback = true;
     else if (a === "--since") flags.since = argv[++i];
     else if (a === "--limit") flags.limit = argv[++i];
     else if (a === "--model") flags.model = argv[++i];
@@ -24,6 +25,10 @@ function parseArgs(argv) {
 
 function printHuman(data) {
   console.log(`tag=${data.tag}  since=${data.since}  recent=${data.recent}  shown=${data.posts.length}  model=${data.model}\n`);
+  if (data.topic) {
+    console.log(`on topic (${data.topic.on.length}):\n  ${data.topic.on.join("\n  ")}`);
+    console.log(`off topic (${data.topic.off.length}):\n  ${data.topic.off.join("\n  ")}\n`);
+  }
   data.posts.forEach((p, i) => {
     const page = p.page === null ? "not needed" : p.page.ok ? "read" : `failed: ${p.page.reason}${p.page.permanent ? " (permanent)" : ""}`;
     console.log(`[${i + 1}] ${p.title}`);
@@ -46,7 +51,7 @@ async function main() {
 
   if (cmd !== "tag" || !tag) {
     die(
-      "usage: node debug.mjs tag <feed_tag> [--since ISO] [--limit N] [--model ID] [--json]\n" +
+      "usage: node debug.mjs tag <feed_tag> [--since ISO] [--limit N] [--model ID] [--fallback] [--json]\n" +
         "  env: TELEGRAM_TOKEN (required), RSSDOGE_BASE_URL (optional)",
     );
   }
@@ -63,6 +68,7 @@ async function main() {
   if (flags.since) params.set("since", flags.since);
   if (flags.limit) params.set("limit", flags.limit);
   if (flags.model) params.set("model", flags.model);
+  if (flags.fallback) params.set("fallback", "1");
 
   const qs = params.toString();
   const url = `${BASE.replace(/\/$/, "")}/debug/tag/${encodeURIComponent(tag)}${qs ? `?${qs}` : ""}`;

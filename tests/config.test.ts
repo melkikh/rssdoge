@@ -32,7 +32,8 @@ describe("config feeds", () => {
     const entries = Object.values(c.feeds).map(resolveFeed);
     const feeds = Math.ceil(entries.length / c.feedGroups) + entries.filter((feed) => feed.hourly).length;
     // Per post: page, one redirect, conversion and gate. Per edition: rank, summaries, send.
-    expect(feeds + c.ingestPostsPerRun * 4).toBeLessThanOrEqual(50);
-    expect(feeds + c.ingestPostsPerPublishRun * 4 + 1 + c.maxItemsPerEdition + 1).toBeLessThanOrEqual(50);
+    const extra = 1 + 3; // backup address of Hacker News, topic filter for up to 120 titles
+    expect(feeds + extra + c.ingestPostsPerRun * 4).toBeLessThanOrEqual(50);
+    expect(feeds + extra + c.ingestPostsPerPublishRun * 4 + 1 + c.maxItemsPerEdition + 1).toBeLessThanOrEqual(50);
   });
 });

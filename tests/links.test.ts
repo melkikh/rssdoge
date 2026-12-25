@@ -20,6 +20,16 @@ describe("link memory", () => {
     expect(Object.keys(new LinkBook(book.snapshot(), day(SEEN_DAYS + 1)).snapshot().seen)).toHaveLength(0);
   });
 
+  it("keeps the topic decision until the link is processed", () => {
+    const book = new LinkBook(emptyLinkMemory(), day(0));
+    book.markOnTopic("https://e.com/a");
+    const next = new LinkBook(book.snapshot(), day(1));
+    expect(next.isOnTopic("https://e.com/a")).toBe(true);
+    expect(next.knows("https://e.com/a")).toBe(false);
+    next.remember("https://e.com/a");
+    expect(next.snapshot().onTopic).toEqual({});
+  });
+
   it("counts failed attempts without marking the link as processed", () => {
     const book = new LinkBook(emptyLinkMemory(), day(0));
     expect(book.fail("https://e.com/a")).toBe(1);

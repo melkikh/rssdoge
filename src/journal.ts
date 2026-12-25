@@ -4,7 +4,7 @@ export const JOURNAL_DAYS = 14;
 export const JOURNAL_LIMIT = 800;
 
 export type Decision = {
-  stage: "fetch" | "enrich" | "gate" | "rank" | "summary" | "send" | "storage" | "ingest" | "publish" | "pool";
+  stage: "fetch" | "topic" | "enrich" | "gate" | "rank" | "summary" | "send" | "storage" | "ingest" | "publish" | "pool";
   outcome: "rejected" | "kept" | "not_selected" | "published" | "deferred" | "expired" | "error" | "completed" | "partial" | "empty" | "failed";
   reason: string;
   source?: string;

@@ -119,7 +119,7 @@ function articleEntries(activity: StatusActivity): JournalEntry[] {
 }
 const stages: Record<JournalEntry["stage"], string> = {
   fetch: "RSS", enrich: "Текст страницы", gate: "Первичный отбор", rank: "Финальный отбор",
-  summary: "Буллиты", send: "Telegram", storage: "Хранение", ingest: "Сбор", publish: "Выпуск", pool: "Пул",
+  topic: "Тема", summary: "Буллиты", send: "Telegram", storage: "Хранение", ingest: "Сбор", publish: "Выпуск", pool: "Пул",
 };
 
 function articleLink(title: string, link?: string): string {

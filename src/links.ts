@@ -10,6 +10,8 @@ export type LinkMemory = {
   seen: Record<string, number>;
   /** link key -> failed attempts to read or evaluate it; the link stays unseen until MAX_ATTEMPTS. */
   retry: Record<string, { attempts: number; day: number }>;
+  /** link key -> day it passed the topic filter; asked once, so a waiting link cannot be dropped later. */
+  onTopic?: Record<string, number>;
 };
 
 export function emptyLinkMemory(): LinkMemory {
@@ -45,12 +47,22 @@ export class LinkBook {
 
   remember(link: string): void {
     const key = linkKey(link);
-    if (this.memory.retry[key]) {
+    if (this.memory.retry[key] || this.memory.onTopic?.[key] !== undefined) {
       delete this.memory.retry[key];
+      delete this.memory.onTopic?.[key];
       this.changed = true;
     }
     if (this.memory.seen[key] === this.today) return;
     this.memory.seen[key] = this.today;
+    this.changed = true;
+  }
+
+  isOnTopic(link: string): boolean {
+    return this.memory.onTopic?.[linkKey(link)] !== undefined;
+  }
+
+  markOnTopic(link: string): void {
+    (this.memory.onTopic ??= {})[linkKey(link)] = this.today;
     this.changed = true;
   }
 
@@ -69,6 +81,7 @@ export class LinkBook {
       version: 1,
       seen: Object.fromEntries(Object.entries(this.memory.seen).filter(([, day]) => fresh(day))),
       retry: Object.fromEntries(Object.entries(this.memory.retry).filter(([, item]) => fresh(item.day))),
+      ...(this.memory.onTopic && { onTopic: Object.fromEntries(Object.entries(this.memory.onTopic).filter(([, day]) => fresh(day))) }),
     };
   }
 }

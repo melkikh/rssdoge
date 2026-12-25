@@ -2,7 +2,7 @@ import type { FeedEntry } from "./feed";
 import {
   EDITORIAL_GATE_PROMPT,
   EDITORIAL_RANK_PROMPT,
-  EDITORIAL_SUMMARY_PROMPT,
+  EDITORIAL_SUMMARY_PROMPT, TOPIC_PROMPT,
 } from "./prompts";
 
 export interface Env {
@@ -36,6 +36,7 @@ export interface AppConfig {
   neuronDailyLimit: number;
   /** Evaluation stops here, so that ranking and summaries always have a reserve. */
   neuronIngestLimit: number;
+  topicPrompt: string;
   editorialGatePrompt: string;
   editorialRankPrompt: string;
   editorialSummaryPrompt: string;
@@ -56,6 +57,8 @@ const FEEDS_PRODUCTION: Record<string, FeedEntry> = {
     format: "hn",
     lookbackDays: 2,
     hourly: true,
+    topicFilter: true,
+    fallback: { url: "https://news.ycombinator.com/over?points=50", format: "hn_page" },
   },
   lobsters_security: "https://lobste.rs/t/security.rss",
   tldr_sec: { url: "https://tldrsec.com/feed.xml", format: "newsletter" },
@@ -101,6 +104,7 @@ export default function config(env: Env): AppConfig {
     maxLookbackDays: 7,
     neuronDailyLimit: 10000,
     neuronIngestLimit: 7500,
+    topicPrompt: TOPIC_PROMPT,
     editorialGatePrompt: EDITORIAL_GATE_PROMPT,
     editorialRankPrompt: EDITORIAL_RANK_PROMPT,
     editorialSummaryPrompt: EDITORIAL_SUMMARY_PROMPT,

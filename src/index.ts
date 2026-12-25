@@ -1,7 +1,7 @@
 import "@cloudflare/workers-types";
 import { Router, error, json, type IRequest } from "itty-router";
 import config, { type AppConfig, type Env } from "./config";
-import { editorialGateDetailed } from "./ai";
+import { editorialGateDetailed, selectTopicsDetailed } from "./ai";
 import { buildShortlist, passesQualityFloor, pruneCurationState } from "./curation";
 import { fetchFeed, getFeedConfig } from "./feed";
 import { readPage } from "./page";
@@ -233,7 +233,7 @@ async function debugTagHandler(request: IRequest, env: Env, ctx: Ctx) {
 
   let posts;
   try {
-    posts = await fetchFeed(feed, {
+    posts = await fetchFeed(url.searchParams.has("fallback") && feed.fallback ? { ...feed, ...feed.fallback } : feed, {
       tag,
       now,
       since,
@@ -244,7 +244,17 @@ async function debugTagHandler(request: IRequest, env: Env, ctx: Ctx) {
   } catch (err) {
     return json({ error: String(err), tag, feed_url: feed.url }, { status: 502 });
   }
-  const recent = posts.filter((post) => post.undated || post.date >= since).sort(sortDate);
+  let recent = posts.filter((post) => post.undated || post.date >= since).sort(sortDate);
+  let topic = null;
+  if (feed.topicFilter) {
+    const asked = recent.filter((post) => post.title).slice(0, 40);
+    const result = await selectTopicsDetailed(asked.map(({ title, link }) => ({ title: title!, link })), {
+      ai: env.AI, model: gateModel, prompt: ctx.config.topicPrompt,
+    });
+    const titles = (on: boolean) => asked.filter((_, index) => !!result.selected?.has(index) === on).map((post) => post.title);
+    topic = { on: titles(true), off: titles(false), neurons: result.neurons, raw_output: result.selected ? undefined : result.rawOutput };
+    recent = asked.filter((_, index) => result.selected?.has(index));
+  }
   const results = [];
   for (const post of recent.slice(0, limit)) {
     const kind = postKind(post.link, feed.kind);
@@ -291,6 +301,7 @@ async function debugTagHandler(request: IRequest, env: Env, ctx: Ctx) {
     since: since.toISOString(),
     model: gateModel,
     recent: recent.length,
+    topic,
     posts: results,
     dry_run: true,
   });

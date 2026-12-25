@@ -99,6 +99,45 @@ export async function editorialGateDetailed(
   return { verdict: issue ? null : parsed.value, rawOutput, neurons: callNeurons(opts.model, result, 20), issue, finishReason: result?.choices?.[0]?.finish_reason };
 }
 
+/** Which of the titles may belong to the subject of the channel; quality is not judged here. */
+export async function selectTopicsDetailed(
+  posts: Array<{ title: string; link: string }>,
+  opts: { ai: Ai; model: string; prompt: string },
+): Promise<{ selected: Set<number> | null; rawOutput: string; neurons: number; finishReason?: string }> {
+  const host = (link: string) => link.match(/^https?:\/\/(?:www\.)?([^/?#]+)/i)?.[1] ?? "";
+  const text = posts.map(({ title, link }, index) => `${index + 1}. ${title} (${host(link)})`).join("\n");
+  const result: any = await opts.ai.run(opts.model, {
+    messages: [
+      { role: "system", content: opts.prompt },
+      { role: "user", content: text },
+    ],
+    response_format: {
+      type: "json_schema",
+      json_schema: {
+        name: "topic_filter",
+        strict: true,
+        schema: {
+          type: "object",
+          properties: { numbers: { type: "array", items: { type: "integer", minimum: 1, maximum: posts.length } } },
+          required: ["numbers"],
+          additionalProperties: false,
+        },
+      },
+    } satisfies ResponseFormatJSONSchema,
+    max_completion_tokens: 400,
+    chat_template_kwargs: { enable_thinking: false },
+  });
+  const rawOutput = extractContent(result);
+  let selected: Set<number> | null = null;
+  try {
+    const { numbers } = JSON.parse(rawOutput);
+    if (!completionIssue(result) && Array.isArray(numbers) && numbers.every((n) => Number.isInteger(n) && n >= 1 && n <= posts.length)) {
+      selected = new Set(numbers.map((n) => n - 1));
+    }
+  } catch {}
+  return { selected, rawOutput, neurons: callNeurons(opts.model, result, 15), finishReason: result?.choices?.[0]?.finish_reason };
+}
+
 export async function rankCandidatesDetailed(
   candidates: Candidate[],
   opts: { ai: Ai; model: string; prompt: string; maxItems: number; recent?: Array<{ title?: string; topic: string }> },

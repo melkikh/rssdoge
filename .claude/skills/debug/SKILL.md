@@ -23,13 +23,14 @@ Tags are the keys of `FEEDS_PRODUCTION` in `src/config.ts`; in the channel they 
 ./node_modules/.bin/dotenvx run -- node .claude/skills/debug/debug.mjs tag unskilled --since 2026-07-01 --json
 ```
 
-Default: 3 newest posts within the source's lookback window; `--limit` up to 10. `--model` overrides the gate model. One post costs roughly 20 neurons.
+Default: 3 newest posts within the source's lookback window; `--limit` up to 10. `--model` overrides the gate model. `--fallback` reads the backup address of the feed (Hacker News). One post costs roughly 20 neurons.
 
 ## Output fields
 
 | Field | Meaning |
 |-------|---------|
 | `recent` | Posts in the feed since `since` |
+| `topic` | Hacker News only: titles on and off topic among the 40 newest; the posts below are the on-topic ones |
 | `rss_chars` | Text length in the feed itself |
 | `page` | `null` when the feed text was enough; `{ok:true}`; or the reason the page could not be read and whether it is `permanent` |
 | `body` | Preview and length of the text that went to the gate |

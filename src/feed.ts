@@ -1,7 +1,7 @@
 import { extractFromXml } from "@extractus/feed-extractor";
 import type { CandidateKind } from "./curation";
 
-export type FeedFormat = "rss" | "hn" | "newsletter";
+export type FeedFormat = "rss" | "hn" | "newsletter" | "hn_page";
 
 export type FeedEntry =
   | string
@@ -13,9 +13,13 @@ export type FeedEntry =
       lookbackDays?: number;
       /** Checked in every run instead of once per rotation: for a source with dozens of links a day. */
       hourly?: boolean;
+      /** Asked when the main address fails. */
+      fallback?: { url: string; format: FeedFormat };
+      /** The feed covers every subject: titles are sorted by topic before anything is read. */
+      topicFilter?: boolean;
     };
 
-export type ResolvedFeed = { url: string; kind: CandidateKind; format: FeedFormat; lookbackDays?: number; hourly?: boolean };
+export type ResolvedFeed = Omit<Exclude<FeedEntry, string>, "kind" | "format"> & { kind: CandidateKind; format: FeedFormat };
 
 export function resolveFeed(entry: FeedEntry): ResolvedFeed {
   if (typeof entry === "string") return { url: entry, kind: "story", format: "rss" };
@@ -225,7 +229,8 @@ export async function fetchFeed(feed: ResolvedFeed, opts: FetchFeedOptions): Pro
   }
   if (feed.format === "hn") return parseHackerNews(await response.json(), opts.tag, opts.maxBodyTotal);
   const { bytes } = await readCapped(response, MAX_FEED_BYTES);
-  return parseFeed(new TextDecoder().decode(bytes), feed.format, opts);
+  const text = new TextDecoder().decode(bytes);
+  return feed.format === "hn_page" ? parseHackerNewsPage(text, opts.tag) : parseFeed(text, feed.format, opts);
 }
 
 export function parseFeed(
@@ -289,6 +294,26 @@ export function hackerNewsUrl(base: string, since: Date): string {
   url.searchParams.set("attributesToRetrieve", "title,url,created_at,story_text,objectID");
   url.searchParams.set("attributesToHighlight", "");
   return url.toString();
+}
+
+/** The HTML list of news.ycombinator.com. Job ads have no score and are skipped. */
+export function parseHackerNewsPage(html: string, tag: string): Post[] {
+  const rows = html.split(/<tr class=['"]athing/).slice(1);
+  if (!rows.length) throw new Error("Unexpected Hacker News page");
+  return rows.flatMap((row) => {
+    const id = row.match(/\bid=['"](\d+)['"]/)?.[1];
+    const [, href, title] = row.match(/class="titleline"><a href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/) ?? [];
+    const date = new Date(`${row.match(/class="age" title="(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)/)?.[1]}Z`);
+    if (!id || !href || !/class="score"/.test(row) || Number.isNaN(date.getTime())) return [];
+    const external = /^https?:/i.test(href);
+    return [{
+      title: decodeEntities(title),
+      link: external ? decodeEntities(href) : `https://news.ycombinator.com/item?id=${id}`,
+      date,
+      tag,
+      body: "",
+    }];
+  });
 }
 
 export function parseHackerNews(data: any, tag: string, maxBodyTotal: number): Post[] {

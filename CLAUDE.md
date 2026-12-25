@@ -35,11 +35,11 @@ Move completed plans to `plans/done/` or delete them. Stable conclusions belong 
 The publication rule is:
 
 ```text
-new link → read the full text → strict quality gate → candidate pool → listwise ranking
+new link → topic by title (Hacker News only) → read the full text → strict quality gate → candidate pool → listwise ranking
   → summarize winners → at most one Telegram notification
 ```
 
-Quotas are ceilings, not targets. An empty edition is valid. There is no bare-header fallback and no source is an automatic pass. An article is never judged by its title: without at least `minReadableChars` of text it does not reach the gate.
+Quotas are ceilings, not targets. An empty edition is valid. There is no bare-header fallback and no source is an automatic pass. An article is never judged by its title: without at least `minReadableChars` of text it does not reach the gate. The topic filter of Hacker News does look at titles, but it only answers what the story is about, not whether it is good.
 
 Candidate kinds:
 
@@ -65,7 +65,8 @@ flowchart TD
     subgraph ingest["ingest — every hour, staged in memory"]
       read["read links + neurons"] --> fetch["fetch hourly sources (HN) + every third of the others"]
       fetch --> pre["lookback 7 days (HN 2) + link memory of all sources + pool"]
-      pre --> cap["round-robin cap: 8 posts, 5 in a publishing slot"]
+      pre --> topic["topic filter of HN titles; off-topic links are remembered"]
+      topic --> cap["round-robin cap: 8 posts, 5 in a publishing slot"]
       cap --> reserve{"neurons today < 7500?"}
       reserve -->|no| later["leave the posts for the next day"]
       reserve -->|yes| page["read the page if the feed text is short or retold"]
@@ -106,7 +107,10 @@ flowchart TD
 flowchart TD
     post["post from a feed"] --> known{"link in memory?"}
     known -->|yes| skip["skip: already decided, whichever source brought it"]
-    known -->|no| body{"≥1500 chars in the feed and not retold?"}
+    known -->|no| topic{"Hacker News: on topic by title?"}
+    topic -->|no| off["journal: list of titles; remember the link"]
+    topic -->|filter failed| wait0["ask again in the next run"]
+    topic -->|"yes, or another source"| body{"≥1500 chars in the feed and not retold?"}
     body -->|yes| gate
     body -->|no| page["readPage: HTML / PDF → AI.toMarkdown; plain text as is"]
     page -->|ok, ≥500 chars| gate["editorialGateDetailed"]
@@ -138,7 +142,7 @@ The cron is `0 * * * *` (UTC). Every run collects; the runs of `publishHoursUTC`
 
 - `hourly` sources (Hacker News) are fetched in every run. The others are split by their position in the config into `feedGroups` = 3 groups, so each is fetched every three hours, weekends included.
 - One run processes at most `ingestPostsPerRun` posts, or `ingestPostsPerPublishRun` when it also publishes. The rest is not marked as seen and waits for the next run. Within a source the newest posts go first.
-- Capacity is about 180 posts a day. HN brings 50–85 stories a day with 50 points (measured 2026-12-24), so it cannot live in the three-hour rotation: its share there is about 57 a day and older stories would leave the two-day window unread.
+- Capacity is about 180 posts a day. HN brings 50–85 stories a day with 50 points (measured 2026-12-24); the topic filter leaves about ten of them.
 
 Every publishing slot ranks the entire retained pool of all kinds and publishes **0–3 total items**: at most three messages and nine materials per weekday, at 11:00, 15:00 and 19:00 Moscow time. Quality floors and the gate prompt did not change with the higher ceiling; it is not a target.
 
@@ -148,7 +152,7 @@ The completed edition marker is `editions.slot`, the exact ISO timestamp from `e
 
 ## Source catalog
 
-`FeedEntry` is a string for a normal RSS/Atom story feed or an object for real differences: `kind`, `format`, `lookbackDays`, `hourly`.
+`FeedEntry` is a string for a normal RSS/Atom story feed or an object for real differences: `kind`, `format`, `lookbackDays`, `hourly`, `topicFilter`, `fallback`.
 
 - blogs: Project Zero, Datadog Security Labs, PortSwigger Research, Trail of Bits, Doyensec, Elastic Security Labs, Wiz, SpecterOps, watchTowr Labs, Synacktiv, Quarkslab, Google (security), Cloudflare Research, Embrace the Red, METR, Filippo Valsorda, Raesene, Rami McCarthy, Unskilled, Kane Narraway, Oblique Security;
 - analysis: Phil Venables;
@@ -161,7 +165,7 @@ Feed gotchas:
 - `trimFeedXml()` cuts the XML to the first 12 items (newsletter: 3 issues) and 20 KB of HTML per item (newsletter: 100 KB) before parsing. It relies on newest-first feeds, which all current ones are. It keeps CPU low and makes large feeds readable (METR is 6.4 MB); at most 2.5 MB is downloaded.
 - Many blogs date posts at midnight and publish them later that day. This is why novelty is decided by link and not by date.
 - Synacktiv has no dates. Posts of an undated feed are taken as already known on the first run (`selectNewPosts`), later only new links count.
-- A feed that failed is fetched once more after the others. In 7 of 15 cron runs on 2026-12-24/25 Hacker News timed out, while the same request from an HTTP call of the Worker took 1–2 seconds.
+- A feed that failed is fetched once more after the others, from `fallback` if it has one. On 2026-12-24/25 Algolia timed out in 8 of 16 cron runs, twice in a row in the last one, while the same request from an HTTP call of the Worker took 1–2 seconds. `hnrss`, used before, is built on Algolia and failed the same way. The backup is the HTML list `news.ycombinator.com/over?points=50`: 30 stories, about ten hours of news.
 - Algolia ignores a repeated `numericFilters`: all conditions go into one comma-separated parameter.
 - In a tl;dr sec issue the main items are paragraphs that open with a link followed by a line break; sponsors and the rest of the links are skipped. The editor's paragraph is a retelling (`retold`), so the page itself is always read; the paragraph is used only if the page stays unreadable after three attempts.
 - Google moved its security blog to `blog.google/security/rss/`; the old address still answers with old posts.
@@ -169,6 +173,10 @@ Feed gotchas:
 ### arXiv
 
 There is no direct arXiv feed since 2026-12-24. It gave 151 of 219 publications (69%), 79% of its papers passed the gate, and the 10 papers a day were the first ones in feed order rather than the best. Papers now arrive only when somebody links to them (HN, Lobsters, tl;dr sec, blogs) and keep the stricter `paper` floors.
+
+### Topic filter
+
+Hacker News carries every subject: of 175 stories on 2026-12-23/25 about one in eight concerned security. Without a filter they took all the slots, and 65 stories left the two-day window unread. `filterTopics()` sends the new titles with their domains to the gate model, up to 40 per call, and only the selected ones are read. A link is asked about once: the answer is kept in the link memory (`seen` for off-topic, `onTopic` for waiting ones). If the call fails, the batch waits for the next run. The rejected titles are listed in the journal (`view=all`, stage `topic`). Check changes of `TOPIC_PROMPT` with `debug.mjs tag hackernews_security`, which prints both lists; `--fallback` reads the backup address.
 
 ### Reading pages
 

@@ -284,6 +284,48 @@ describe("scheduled decision journal", () => {
     expect(ctx.errors.capture).toHaveBeenCalledOnce();
   });
 
+  it("sorts an all-subject feed by topic once and reads only what fits", async () => {
+    const { ctx, kv } = setup(new Date(), { hn: { url: "https://hn.example/", topicFilter: true }, blog: "https://blog.example/rss" });
+    vi.mocked(fetchFeed).mockImplementation(async (_feed, { tag }) => tag === "hn"
+      ? ["cake", "exploit", "opera"].map((id) => post(id, "2026-12-18T00:00:00Z", undefined, "hn"))
+      : [post("blog", "2026-12-18T00:00:00Z", undefined, "blog")]);
+    const isTopic = (input: any) => input.response_format.json_schema.name === "topic_filter";
+    const env = { AI: { run: vi.fn(async (_model: string, input: any) => ({ response: isTopic(input) ? '{"numbers":[2]}' : keep() })) } } as any;
+    await runScheduled(hour("2026-12-18T09:00:00Z"), env, ctx);
+    await runScheduled(hour("2026-12-18T10:00:00Z"), env, ctx);
+    const topicCalls = env.AI.run.mock.calls.filter(([, input]: any) => isTopic(input));
+    expect(topicCalls).toHaveLength(1);
+    expect(topicCalls[0][1].messages[1].content).toBe("1. Post cake (example.com)\n2. Post exploit (example.com)\n3. Post opera (example.com)");
+    const state = await kv.getCurationState();
+    expect(state.candidates.map((item) => item.title).sort()).toEqual(["Post blog", "Post exploit"]);
+    expect(state.sourceStats.hn).toMatchObject({ fetched: 3, evaluated: 1, kept: 1, dropped: 2 });
+    const journal = await kv.getJournal(new Date("2026-12-18T10:00:00Z"));
+    expect(journal.filter((entry) => entry.stage === "topic").map((entry) => entry.reason)).toEqual(["Не по теме: Post cake · Post opera"]);
+  });
+
+  it("asks about the topic again later when the filter fails, and does not hold up other sources", async () => {
+    const { ctx, kv } = setup(new Date(), { hn: { url: "https://hn.example/", topicFilter: true }, blog: "https://blog.example/rss" });
+    vi.mocked(fetchFeed).mockImplementation(async (_feed, { tag }) => [post(tag, "2026-12-18T00:00:00Z", undefined, tag)]);
+    let topicReply = '{"numbers":[7]}';
+    const env = { AI: { run: vi.fn(async (_model: string, input: any) => ({ response: input.response_format.json_schema.name === "topic_filter" ? topicReply : keep() })) } } as any;
+    await runScheduled(hour("2026-12-18T09:00:00Z"), env, ctx);
+    expect((await kv.getCurationState()).candidates.map((item) => item.title)).toEqual(["Post blog"]);
+    topicReply = '{"numbers":[1]}';
+    await runScheduled(hour("2026-12-18T10:00:00Z"), env, ctx);
+    expect((await kv.getCurationState()).candidates.map((item) => item.title)).toEqual(["Post blog", "Post hn"]);
+  });
+
+  it("takes the feed from the backup address when the main one fails", async () => {
+    const fallback = { url: "https://backup.example/", format: "hn_page" as const };
+    const { ctx, kv } = setup(new Date(), { hn: { url: "https://hn.example/", format: "hn", fallback } });
+    vi.mocked(fetchFeed).mockClear();
+    vi.mocked(fetchFeed).mockRejectedValueOnce(new Error("timeout")).mockResolvedValueOnce([post("a", "2026-12-18T00:00:00Z", undefined, "hn")]);
+    await runScheduled(hour("2026-12-18T09:00:00Z"), gateAI(keep), ctx);
+    expect(vi.mocked(fetchFeed).mock.calls[1][0]).toMatchObject(fallback);
+    expect((await kv.getCurationState()).candidates).toHaveLength(1);
+    expect(ctx.errors.capture).not.toHaveBeenCalled();
+  });
+
   it("evaluates a link once when several sources carry it", async () => {
     const { ctx } = setup(new Date(), { blog: "https://a.example/rss", lobsters: "https://b.example/rss" });
     vi.mocked(fetchFeed).mockImplementation(async (_feed, { tag }) => [

@@ -15,7 +15,7 @@ import {
   recordSummaryFailures,
   removePublished,
 } from "./curation";
-import { editorialGateDetailed, rankCandidatesDetailed, summarizePostDetailed, type SummaryRejection } from "./ai";
+import { editorialGateDetailed, rankCandidatesDetailed, selectTopicsDetailed, summarizePostDetailed, type SummaryRejection } from "./ai";
 import type { Post, ResolvedFeed } from "./feed";
 import { fetchFeed, getFeedConfig, resolveFeed } from "./feed";
 import { LinkBook, linkKey, MAX_ATTEMPTS, type LinkMemory } from "./links";
@@ -105,12 +105,14 @@ async function fetchSources(ctx: RunContext, sources: Array<[string, ResolvedFee
     }),
   });
   const first = await Promise.all(sources.map((source) => load(source).catch(() => null)));
-  // In cron runs Hacker News often times out and answers a moment later, so failed feeds get a second try.
   const results = await Promise.all(sources.map(async (source, index) => {
     if (first[index]) return first[index];
-    const [tag] = source;
+    const [tag, feed] = source;
     try {
-      return await load(source);
+      if (!feed.fallback) return await load(source);
+      const { posts } = await load([tag, { ...feed, ...feed.fallback }]);
+      ctx.journal?.add({ source: tag, stage: "fetch", outcome: "partial", reason: "Основной адрес не ответил, лента взята с запасного." });
+      return { tag, feed, posts };
     } catch (err) {
       capture(ctx, `Failed to fetch '${tag}' feed`, err, {
         source: tag, stage: "fetch", outcome: "error", code: "fetch_failed", reason: "Не удалось получить или разобрать ленту. Следующая проверка через несколько часов, статьи не теряются.",
@@ -213,6 +215,60 @@ export function postKind(link: string, feedKind: CandidateKind): CandidateKind {
   }
 }
 
+const TOPIC_BATCH = 40;
+
+/**
+ * Splits the new posts of all-subject feeds by title. A link is asked about once: off-topic ones are
+ * remembered as decided. When the model fails, the batch waits for the next run.
+ */
+async function filterTopics(env: Env, ctx: RunContext, posts: Post[], book: LinkBook) {
+  const undecided = posts.filter((post) => post.title
+    && getFeedConfig(ctx.config.feeds, post.tag)?.topicFilter && !book.isOnTopic(post.link));
+  const batches = Array.from({ length: Math.ceil(undecided.length / TOPIC_BATCH) }, (_, i) => undecided.slice(i * TOPIC_BATCH, (i + 1) * TOPIC_BATCH));
+  const offTopic: Post[] = [];
+  const waiting: Post[] = [];
+  let neurons = 0;
+  await Promise.all(batches.map(async (batch) => {
+    const failed = (cause: unknown) => {
+      waiting.push(...batch);
+      capture(ctx, "Topic filter failed", cause, {
+        stage: "topic", outcome: "error", model: ctx.config.gateModel, code: "topic_failed",
+        reason: "Не удалось отобрать истории по теме. Они дождутся следующего запуска.",
+      });
+    };
+    try {
+      const result = await selectTopicsDetailed(batch.map(({ title, link }) => ({ title: title!, link })), {
+        ai: env.AI, model: ctx.config.gateModel, prompt: ctx.config.topicPrompt,
+      });
+      neurons += result.neurons;
+      if (!result.selected) return failed({ rawOutput: result.rawOutput.slice(0, 4000), finishReason: result.finishReason });
+      batch.forEach((post, index) => {
+        if (result.selected!.has(index)) book.markOnTopic(post.link);
+        else {
+          book.remember(post.link);
+          offTopic.push(post);
+        }
+      });
+    } catch (err) {
+      failed(err);
+    }
+  }));
+  // Several short entries, because a journal reason is limited to 600 characters.
+  let line = "";
+  const flush = () => {
+    if (line) ctx.journal?.add({ stage: "topic", outcome: "rejected", model: ctx.config.gateModel, reason: `Не по теме: ${line}` });
+    line = "";
+  };
+  for (const { title } of offTopic) {
+    const item = title!.slice(0, 120);
+    if (line.length + item.length > 550) flush();
+    line += `${line ? " · " : ""}${item}`;
+  }
+  flush();
+  const skipped = new Set([...offTopic, ...waiting]);
+  return { posts: posts.filter((post) => !skipped.has(post)), offTopic, neurons };
+}
+
 async function ingest(
   env: Env,
   ctx: RunContext,
@@ -240,11 +296,19 @@ async function ingest(
       fresh.push(post);
     }
   }
-  const posts = roundRobinPosts(fresh, maxPosts, sources.map(([tag]) => tag));
+  const topic = neuronsToday < ctx.config.neuronIngestLimit
+    ? await filterTopics(env, ctx, fresh, book)
+    : { posts: fresh, offTopic: [], neurons: 0 };
+  const posts = roundRobinPosts(topic.posts, maxPosts, sources.map(([tag]) => tag));
 
   const candidates: Candidate[] = [];
   const sourceStats: Record<string, SourceCurationStats> = {};
-  let neuronDelta = 0;
+  const statsOf = (tag: string) => sourceStats[tag] ??= { fetched: 0, evaluated: 0, kept: 0, dropped: 0, invalid: 0, published: 0 };
+  for (const { tag } of topic.offTopic) {
+    statsOf(tag).fetched++;
+    statsOf(tag).dropped++;
+  }
+  let neuronDelta = topic.neurons;
   let processed = 0;
   let postponed = 0;
   let gateAnswered = false;
@@ -258,7 +322,7 @@ async function ingest(
       });
       break;
     }
-    const stats = sourceStats[post.tag] ??= { fetched: 0, evaluated: 0, kept: 0, dropped: 0, invalid: 0, published: 0 };
+    const stats = statsOf(post.tag);
     const kind = postKind(post.link, getFeedConfig(ctx.config.feeds, post.tag)!.kind);
     const done = () => {
       book.remember(post.link);
@@ -377,9 +441,9 @@ async function ingest(
     const dates = posts.filter((post) => !post.undated).map((post) => post.date.getTime());
     if (dates.length) postsByTag[tag] = { count: posts.length, maxDate: new Date(Math.max(...dates)) };
   }
-  if (posts.length || ctx.journal?.hasErrors) ctx.journal?.add({
+  if (posts.length || topic.offTopic.length || ctx.journal?.hasErrors) ctx.journal?.add({
     stage: "ingest", outcome: ctx.journal.hasErrors ? "partial" : "completed",
-    reason: `Новых ссылок: ${fresh.length}; обработано: ${processed}; прошли gate: ${candidates.length}; отложено до следующей попытки: ${postponed}; ждут очереди: ${fresh.length - processed - postponed}.`,
+    reason: `Новых ссылок: ${fresh.length}; не по теме: ${topic.offTopic.length}; обработано: ${processed}; прошли gate: ${candidates.length}; отложено до следующей попытки: ${postponed}; ждут очереди: ${fresh.length - topic.offTopic.length - processed - postponed}.`,
   });
   return {
     state: addSourceStats(addCandidates(pruned, candidates), sourceStats),
