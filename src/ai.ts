@@ -73,9 +73,11 @@ function clippedBody(body: string, max: number): string {
 
 export async function editorialGateDetailed(
   post: { title: string | undefined; body: string; source: string; kind: CandidateKind },
-  opts: { ai: Ai; model: string; prompt: string; maxBodyChars: number },
+  opts: { ai: Ai; model: string; prompt: string; maxBodyChars: number; now: Date },
 ): Promise<{ verdict: EditorialVerdict | null; rawOutput: string; neurons: number; issue?: OutputIssue; finishReason?: string }> {
   const text = [
+    // Without the date the model takes fresh articles for fiction from the future.
+    `Today: ${opts.now.toISOString().slice(0, 10)}`,
     `Kind: ${post.kind}`,
     `Source: ${post.source}`,
     `Title: ${post.title ?? ""}`,

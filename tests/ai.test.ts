@@ -81,7 +81,7 @@ describe("editorial AI boundaries", () => {
     const ai = mockAI(raw);
     const result = await editorialGateDetailed(
       { title: "Test", body: "x".repeat(200), source: "test", kind: "story" },
-      { ai: ai as any, model: "m", prompt: "p", maxBodyChars: 1000 },
+      { ai: ai as any, model: "m", prompt: "p", maxBodyChars: 1000, now: new Date("2026-12-25T08:00:00Z") },
     );
     expect(result.verdict).toEqual(verdict);
     const format = ai.run.mock.calls[0][1].response_format;
@@ -108,7 +108,7 @@ describe("editorial AI boundaries", () => {
   ])("reports the cause of an invalid gate response: %s", async (content, finish_reason, code) => {
     const result = await editorialGateDetailed(
       { title: "Test", body: "body", source: "test", kind: "story" },
-      { ai: { run: async () => ({ choices: [{ message: { content }, finish_reason }] }) } as any, model: "gate", prompt: "p", maxBodyChars: 1000 },
+      { ai: { run: async () => ({ choices: [{ message: { content }, finish_reason }] }) } as any, model: "gate", prompt: "p", maxBodyChars: 1000, now: new Date("2026-12-25T08:00:00Z") },
     );
     expect(result.verdict).toBeNull();
     expect(result.issue?.code).toBe(code);
@@ -116,12 +116,13 @@ describe("editorial AI boundaries", () => {
 
   it("tells the gate when the article was shortened by us", async () => {
     const run = vi.fn(async (_model: string, _input: any) => ({ response: "{}" }));
-    const gate = (body: string) => editorialGateDetailed({ title: "T", body, source: "s", kind: "story" }, { ai: { run } as any, model: "m", prompt: "p", maxBodyChars: 1000 });
+    const gate = (body: string) => editorialGateDetailed({ title: "T", body, source: "s", kind: "story" }, { ai: { run } as any, model: "m", prompt: "p", maxBodyChars: 1000, now: new Date("2026-12-25T08:00:00Z") });
     await gate("a".repeat(1000));
     await gate("a".repeat(1001));
     const texts = run.mock.calls.map(([, input]) => input.messages[1].content as string);
     expect(texts[0]).toContain("Text: full");
     expect(texts[1]).toContain("Text: excerpt");
+    expect(texts[0]).toContain("Today: 2026-12-25");
   });
 
   it("maps short ranking aliases and fails closed on an invalid id", async () => {
@@ -171,7 +172,7 @@ describe("editorial AI boundaries", () => {
     const ai = { run: vi.fn().mockRejectedValue(error) };
     await expect(editorialGateDetailed(
       { title: "Test", body: "body", source: "test", kind: "story" },
-      { ai: ai as any, model: "gate", prompt: "p", maxBodyChars: 1000 },
+      { ai: ai as any, model: "gate", prompt: "p", maxBodyChars: 1000, now: new Date("2026-12-25T08:00:00Z") },
     )).rejects.toBe(error);
     expect(ai.run).toHaveBeenCalledTimes(1);
   });

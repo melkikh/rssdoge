@@ -275,6 +275,7 @@ async function debugTagHandler(request: IRequest, env: Env, ctx: Ctx) {
             model: gateModel,
             prompt: ctx.config.editorialGatePrompt,
             maxBodyChars: ctx.config.gateMaxBodyChars,
+            now,
           },
         );
       } catch (err) {

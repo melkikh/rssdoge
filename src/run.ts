@@ -365,6 +365,7 @@ async function ingest(
           model: ctx.config.gateModel,
           prompt: ctx.config.editorialGatePrompt,
           maxBodyChars: ctx.config.gateMaxBodyChars,
+          now,
         },
       );
       gateAnswered = true;
