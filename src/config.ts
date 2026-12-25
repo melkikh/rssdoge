@@ -58,7 +58,6 @@ const FEEDS_PRODUCTION: Record<string, FeedEntry> = {
     lookbackDays: 2,
     hourly: true,
     topicFilter: true,
-    fallback: { url: "https://news.ycombinator.com/over?points=50", format: "hn_page" },
   },
   lobsters_security: "https://lobste.rs/t/security.rss",
   tldr_sec: { url: "https://tldrsec.com/feed.xml", format: "newsletter" },

@@ -107,12 +107,9 @@ async function fetchSources(ctx: RunContext, sources: Array<[string, ResolvedFee
   const first = await Promise.all(sources.map((source) => load(source).catch(() => null)));
   const results = await Promise.all(sources.map(async (source, index) => {
     if (first[index]) return first[index];
-    const [tag, feed] = source;
+    const [tag] = source;
     try {
-      if (!feed.fallback) return await load(source);
-      const { posts } = await load([tag, { ...feed, ...feed.fallback }]);
-      ctx.journal?.add({ source: tag, stage: "fetch", outcome: "partial", reason: "Основной адрес не ответил, лента взята с запасного." });
-      return { tag, feed, posts };
+      return await load(source);
     } catch (err) {
       capture(ctx, `Failed to fetch '${tag}' feed`, err, {
         source: tag, stage: "fetch", outcome: "error", code: "fetch_failed", reason: "Не удалось получить или разобрать ленту. Следующая проверка через несколько часов, статьи не теряются.",

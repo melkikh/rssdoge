@@ -315,17 +315,6 @@ describe("scheduled decision journal", () => {
     expect((await kv.getCurationState()).candidates.map((item) => item.title)).toEqual(["Post blog", "Post hn"]);
   });
 
-  it("takes the feed from the backup address when the main one fails", async () => {
-    const fallback = { url: "https://backup.example/", format: "hn_page" as const };
-    const { ctx, kv } = setup(new Date(), { hn: { url: "https://hn.example/", format: "hn", fallback } });
-    vi.mocked(fetchFeed).mockClear();
-    vi.mocked(fetchFeed).mockRejectedValueOnce(new Error("timeout")).mockResolvedValueOnce([post("a", "2026-12-18T00:00:00Z", undefined, "hn")]);
-    await runScheduled(hour("2026-12-18T09:00:00Z"), gateAI(keep), ctx);
-    expect(vi.mocked(fetchFeed).mock.calls[1][0]).toMatchObject(fallback);
-    expect((await kv.getCurationState()).candidates).toHaveLength(1);
-    expect(ctx.errors.capture).not.toHaveBeenCalled();
-  });
-
   it("evaluates a link once when several sources carry it", async () => {
     const { ctx } = setup(new Date(), { blog: "https://a.example/rss", lobsters: "https://b.example/rss" });
     vi.mocked(fetchFeed).mockImplementation(async (_feed, { tag }) => [

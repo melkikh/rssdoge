@@ -152,7 +152,7 @@ The completed edition marker is `editions.slot`, the exact ISO timestamp from `e
 
 ## Source catalog
 
-`FeedEntry` is a string for a normal RSS/Atom story feed or an object for real differences: `kind`, `format`, `lookbackDays`, `hourly`, `topicFilter`, `fallback`.
+`FeedEntry` is a string for a normal RSS/Atom story feed or an object for real differences: `kind`, `format`, `lookbackDays`, `hourly`, `topicFilter`.
 
 - blogs: Project Zero, Datadog Security Labs, PortSwigger Research, Trail of Bits, Doyensec, Elastic Security Labs, Wiz, SpecterOps, watchTowr Labs, Synacktiv, Quarkslab, Google (security), Cloudflare Research, Embrace the Red, METR, Filippo Valsorda, Raesene, Rami McCarthy, Unskilled, Kane Narraway, Oblique Security;
 - analysis: Phil Venables;
@@ -165,7 +165,7 @@ Feed gotchas:
 - `trimFeedXml()` cuts the XML to the first 12 items (newsletter: 3 issues) and 20 KB of HTML per item (newsletter: 100 KB) before parsing. It relies on newest-first feeds, which all current ones are. It keeps CPU low and makes large feeds readable (METR is 6.4 MB); at most 2.5 MB is downloaded.
 - Many blogs date posts at midnight and publish them later that day. This is why novelty is decided by link and not by date.
 - Synacktiv has no dates. Posts of an undated feed are taken as already known on the first run (`selectNewPosts`), later only new links count.
-- A feed that failed is fetched once more after the others, from `fallback` if it has one. On 2026-12-24/25 Algolia timed out in 8 of 16 cron runs, twice in a row in the last one, while the same request from an HTTP call of the Worker took 1–2 seconds. `hnrss`, used before, is built on Algolia and failed the same way. The backup is the HTML list `news.ycombinator.com/over?points=50`: 30 stories, about ten hours of news.
+- A feed that failed is fetched once more after the others. On 2026-12-24/25 Algolia timed out in 8 of 16 cron runs, twice in a row in the last one, while the same request from an HTTP call of the Worker took 1–2 seconds. `hnrss`, used before, is built on Algolia and failed the same way. This loses nothing: a successful run gets every story of the last two days. `news.ycombinator.com` itself is not an alternative, it answers Workers with HTTP 419.
 - Algolia ignores a repeated `numericFilters`: all conditions go into one comma-separated parameter.
 - In a tl;dr sec issue the main items are paragraphs that open with a link followed by a line break; sponsors and the rest of the links are skipped. The editor's paragraph is a retelling (`retold`), so the page itself is always read; the paragraph is used only if the page stays unreadable after three attempts.
 - Google moved its security blog to `blog.google/security/rss/`; the old address still answers with old posts.
@@ -176,7 +176,7 @@ There is no direct arXiv feed since 2026-12-24. It gave 151 of 219 publications 
 
 ### Topic filter
 
-Hacker News carries every subject: of 175 stories on 2026-12-23/25 about one in eight concerned security. Without a filter they took all the slots, and 65 stories left the two-day window unread. `filterTopics()` sends the new titles with their domains to the gate model, up to 40 per call, and only the selected ones are read. A link is asked about once: the answer is kept in the link memory (`seen` for off-topic, `onTopic` for waiting ones). If the call fails, the batch waits for the next run. The rejected titles are listed in the journal (`view=all`, stage `topic`). Check changes of `TOPIC_PROMPT` with `debug.mjs tag hackernews_security`, which prints both lists; `--fallback` reads the backup address.
+Hacker News carries every subject: of 175 stories on 2026-12-23/25 about one in eight concerned security. Without a filter they took all the slots, and 65 stories left the two-day window unread. `filterTopics()` sends the new titles with their domains to the gate model, up to 40 per call, and only the selected ones are read. A link is asked about once: the answer is kept in the link memory (`seen` for off-topic, `onTopic` for waiting ones). If the call fails, the batch waits for the next run. The rejected titles are listed in the journal (`view=all`, stage `topic`). Check changes of `TOPIC_PROMPT` with `debug.mjs tag hackernews_security`, which prints both lists.
 
 ### Reading pages
 

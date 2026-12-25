@@ -233,7 +233,7 @@ async function debugTagHandler(request: IRequest, env: Env, ctx: Ctx) {
 
   let posts;
   try {
-    posts = await fetchFeed(url.searchParams.has("fallback") && feed.fallback ? { ...feed, ...feed.fallback } : feed, {
+    posts = await fetchFeed(feed, {
       tag,
       now,
       since,

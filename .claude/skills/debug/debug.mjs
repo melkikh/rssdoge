@@ -9,12 +9,11 @@ function die(msg) {
 }
 
 function parseArgs(argv) {
-  const flags = { json: false, fallback: false, since: null, limit: null, model: null };
+  const flags = { json: false, since: null, limit: null, model: null };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--json") flags.json = true;
-    else if (a === "--fallback") flags.fallback = true;
     else if (a === "--since") flags.since = argv[++i];
     else if (a === "--limit") flags.limit = argv[++i];
     else if (a === "--model") flags.model = argv[++i];
@@ -51,7 +50,7 @@ async function main() {
 
   if (cmd !== "tag" || !tag) {
     die(
-      "usage: node debug.mjs tag <feed_tag> [--since ISO] [--limit N] [--model ID] [--fallback] [--json]\n" +
+      "usage: node debug.mjs tag <feed_tag> [--since ISO] [--limit N] [--model ID] [--json]\n" +
         "  env: TELEGRAM_TOKEN (required), RSSDOGE_BASE_URL (optional)",
     );
   }
@@ -68,7 +67,6 @@ async function main() {
   if (flags.since) params.set("since", flags.since);
   if (flags.limit) params.set("limit", flags.limit);
   if (flags.model) params.set("model", flags.model);
-  if (flags.fallback) params.set("fallback", "1");
 
   const qs = params.toString();
   const url = `${BASE.replace(/\/$/, "")}/debug/tag/${encodeURIComponent(tag)}${qs ? `?${qs}` : ""}`;

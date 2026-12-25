@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  coerceToString, entryBodyFromFeedEntry, hackerNewsUrl, newsletterLinks, parseFeed, parseHackerNews, parseHackerNewsPage, resolveFeed, trimFeedXml,
+  coerceToString, entryBodyFromFeedEntry, hackerNewsUrl, newsletterLinks, parseFeed, parseHackerNews, resolveFeed, trimFeedXml,
 } from "../src/feed";
 
 // Shape from feed-extractor for arXiv cs.CR RSS entries (abstract in description)
@@ -141,16 +141,6 @@ describe("Hacker News API", () => {
       { link: "https://news.ycombinator.com/item?id=2", body: "Why & how" },
     ]);
     expect(() => parseHackerNews({ error: "x" }, "hn", 100)).toThrow();
-  });
-
-  it("reads the HTML list as a backup and skips job ads", () => {
-    const row = (id: number, href: string, title: string, score = true) => `<tr class="athing submission" id="${id}"><td class="title"><span class="titleline"><a href="${href}" rel="nofollow">${title}</a><span class="sitebit comhead"> (<a href="from?site=e.com">e.com</a>)</span></span></td></tr><tr><td class="subtext">${score ? `<span class="score" id="score_${id}">60 points</span>` : ""} <span class="age" title="2026-12-23T19:17:45 1766517465"><a href="item?id=${id}">1 day ago</a></span></td></tr>`;
-    const html = `<table>${row(1, "https://e.com/a?x=1&amp;y=2", "A &amp; B")}${row(2, "https://e.com/job", "Job", false)}${row(3, "item?id=3", "Ask HN: C")}</table>`;
-    expect(parseHackerNewsPage(html, "hn")).toEqual([
-      { title: "A & B", link: "https://e.com/a?x=1&y=2", date: new Date("2026-12-23T19:17:45Z"), tag: "hn", body: "" },
-      { title: "Ask HN: C", link: "https://news.ycombinator.com/item?id=3", date: new Date("2026-12-23T19:17:45Z"), tag: "hn", body: "" },
-    ]);
-    expect(() => parseHackerNewsPage("<html>Sorry.</html>", "hn")).toThrow();
   });
 });
 
